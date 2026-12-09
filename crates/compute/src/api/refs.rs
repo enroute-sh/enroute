@@ -65,8 +65,8 @@ impl RefService for Api {
             .updates
             .into_iter()
             .map(|update| {
-                let old = optional_oid(update.old_object_id.as_ref())?;
-                let new = optional_oid(update.new_object_id.as_ref())?;
+                let old = optional_oid(update.old_object_id.as_ref(), format)?;
+                let new = optional_oid(update.new_object_id.as_ref(), format)?;
                 if old.is_none() && new.is_none() {
                     return Err(Status::invalid_argument(format!(
                         "deleting {} needs its old_object_id",
@@ -118,10 +118,16 @@ impl RefService for Api {
     ) -> Result<Response<IsAncestorResponse>, Status> {
         let request = request.into_inner();
         let (_, snap) = self.snapshot(request.repo.as_ref()).await?;
-        let ancestor = require_oid(request.ancestor_commit_id.as_ref(), "ancestor_commit_id")?;
+        let format = snap.format();
+        let ancestor = require_oid(
+            request.ancestor_commit_id.as_ref(),
+            "ancestor_commit_id",
+            format,
+        )?;
         let descendant = require_oid(
             request.descendant_commit_id.as_ref(),
             "descendant_commit_id",
+            format,
         )?;
         let is_ancestor = query::is_ancestor(&snap, ancestor, descendant)
             .await

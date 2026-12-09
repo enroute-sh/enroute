@@ -24,9 +24,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
+use tokio::time::Instant;
 
 use enroute_shared::proto::PendingRepo;
 use enroute_shared::state::{Command, Commit, LayerMeta};

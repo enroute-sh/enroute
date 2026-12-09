@@ -5,9 +5,10 @@
 //! binary does.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use tokio::time::Instant;
 
 pub(crate) use enroute::config::PreReceiveMode;
 use enroute::node::{Config, Store};

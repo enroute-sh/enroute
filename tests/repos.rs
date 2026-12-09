@@ -5,7 +5,6 @@
 
 #![expect(
     clippy::excessive_nesting,
-    clippy::too_many_lines,
     reason = "a test fails by panicking, on values it chose itself"
 )]
 
@@ -162,6 +161,67 @@ async fn objects_over_the_limit_are_refused() {
     assert_eq!(e.code(), tonic::Code::InvalidArgument, "{e}");
 }
 
+/// A push, or a fetch from a remote, whose pack is over `max_pack_bytes`
+/// fails with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packs_over_the_limit_are_refused() {
+    use enroute_api::api::v1alpha1::{
+        FetchFromRemoteRequest, Remote, sync_service_client::SyncServiceClient,
+    };
+    use enroute_api::common::v1alpha1::RepoKey;
+
+    let server = Server::start_with(|c| c.compute.max_pack_bytes = Some(2000)).await;
+    let remote = Server::start().await;
+    let git = Git::new();
+    let src = git.init("src").await;
+    git.commit_file(&src, "small", "a\n", "c1").await;
+    let url = server.repo_url("limited");
+    assert!(push(&git, &src, &url, "main").await.0);
+    // Pseudo-random hex digits, which zlib cannot shrink under the limit.
+    let mut state = 1u64;
+    let noise: String = (0..4000)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            char::from_digit(u32::try_from(state >> 60).unwrap(), 16).unwrap()
+        })
+        .collect();
+    git.commit_file(&src, "big", &noise, "c2").await;
+    let (ok, out) = push(&git, &src, &url, "main").await;
+    assert!(
+        !ok && out.contains("pack is over the limit of 2000 bytes"),
+        "{out}"
+    );
+
+    let source = remote.repo_url("source");
+    assert!(push(&git, &src, &source, "main").await.0);
+    let error = SyncServiceClient::connect(server.api.clone())
+        .await
+        .unwrap()
+        .fetch_from_remote(FetchFromRemoteRequest {
+            repo: Some(RepoKey {
+                key: "limited".into(),
+            }),
+            remote: Some(Remote {
+                url: source,
+                credentials: None,
+                address_overrides: vec!["127.0.0.1".into()],
+            }),
+            prefixes: vec!["refs/heads/".into()],
+            refs: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
+    assert!(
+        error
+            .message()
+            .contains("pack is over the limit of 2000 bytes"),
+        "{error}"
+    );
+}
+
 /// Without `create_on_push`, a push, a clone or an API commit to a missing
 /// repository is not found, and creates nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -268,8 +328,9 @@ async fn start(root: &Path, i: usize, addr: std::net::SocketAddr) -> Server {
 ///
 /// Created again, the repository is new and empty everywhere, and listings
 /// through any node agree.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn deleted_and_created_again_on_a_cluster() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let servers = cluster(root.path(), &local_store(root.path()), 3, cluster_config).await;
     let compute = |i: usize| servers[i].node.compute().unwrap();
@@ -277,15 +338,11 @@ async fn deleted_and_created_again_on_a_cluster() {
     let src = git.init("src").await;
     compute(0).create_repo("r", "main").await.unwrap();
     for s in &servers {
-        let names: Vec<_> = s
-            .node
-            .compute()
-            .unwrap()
-            .list_repos("", "", 10)
-            .await
-            .unwrap()
-            .repos;
-        assert_eq!(names.len(), 1, "listed at once through every node");
+        let c = s.node.compute().unwrap();
+        for prefix in ["", "r"] {
+            let names = c.list_repos(prefix, "", 10).await.unwrap().repos;
+            assert_eq!(names.len(), 1, "listed at once through every node");
+        }
     }
     push_commits(&git, &src, &servers[0].repo_url("r"), 0, 3).await;
     clone_matches(&git, &src, &servers[1].repo_url("r"), "before").await;
@@ -381,8 +438,9 @@ async fn deleted_and_created_again_on_a_cluster() {
 ///
 /// Any sequencer has the tombstone, and at startup the replica drops its copy
 /// once the state object says deleted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn a_lagging_replica_never_serves_the_deleted_repository() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let servers = cluster(root.path(), &local_store(root.path()), 3, cluster_config).await;
     let mut servers: Vec<Option<Server>> = servers.into_iter().map(Some).collect();
@@ -453,8 +511,9 @@ async fn a_lagging_replica_never_serves_the_deleted_repository() {
 }
 
 /// Restarting every node keeps a deletion, and then a new incarnation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn deletions_and_new_incarnations_survive_restarts() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let servers = cluster(root.path(), &local_store(root.path()), 3, cluster_config).await;
     let mut servers: Vec<Option<Server>> = servers.into_iter().map(Some).collect();
@@ -502,8 +561,9 @@ async fn deletions_and_new_incarnations_survive_restarts() {
 ///
 /// The trash marker reclaims them while the repository stays deleted, and the
 /// layer sweep too once it is created again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn deleted_layer_files_are_reclaimed() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let mut c = Config::local(root.path().join("data"), local_store(root.path()));
     c.compute.inline_layer_bytes = 0; // every push uploads a layer

@@ -244,7 +244,7 @@ pub(crate) async fn ingest(
     olds: Option<Vec<Oid>>,
     scanned: Pass1,
 ) -> Result<Ingested> {
-    let t0 = std::time::Instant::now();
+    let t0 = tokio::time::Instant::now();
 
     // 1. The pack's REF_DELTA bases in the snapshot (a thin pack's) are
     //    loaded before deltas are resolved.

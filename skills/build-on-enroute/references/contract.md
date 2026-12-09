@@ -63,19 +63,28 @@ It answers:
 |                     | `GetRepository`    | The default branch, and the last push time.                    |
 |                     | `ListRepositories` | Every repository here, or one `prefix`, in key order, a page at a time. |
 |                     | `DeleteRepository` | Nothing. Idempotent, and the storage is reclaimed later.       |
+|                     | `SetDefaultBranch` | The repository, with `HEAD` on another existing branch.        |
 | `RefService`        | `ListRefs`         | Every ref, or the ones under given prefixes. `HEAD` is the separate `default_branch`. |
 |                     | `UpdateRefs`       | One outcome per update. Each lands or fails on its own.        |
 |                     | `IsAncestor`       | Whether one commit is in another's history.                    |
 | `ObjectService`     | `GetObject`        | A stream: one header, then the bytes.                          |
-|                     | `ListTree`         | A stream of paths under a commit or tree.                      |
-|                     | `ListCommits`      | A stream of commits, newest first, paged.                      |
-|                     | `DiffCommit`       | A stream of changed paths, as blob id pairs.                   |
+|                     | `StatObjects`      | Kind and decoded size for up to 10,000 IDs, in order; missing IDs have unspecified kind and zero size. |
+|                     | `ListTree`         | A stream of paths under a commit or tree, in `git ls-tree -r -t` order, paged; with `path` and `depth`, one directory or a few levels of it, with each blob's mode and size. |
+|                     | `ListCommits`      | A stream of commits, newest first, paged; with `path`, only those that changed it. |
+|                     | `DiffCommit`       | A stream of changed paths, with each side's id, kind, mode and size; with `paths`, only those and what is under them; with `renames`, renames paired as `git diff -M` pairs them. |
 |                     | `FindMergeBases`   | Where two histories last agreed, as a set, in no defined order.     |
 | `SyncService`       | `PushToRemote`     | One outcome per ref sent to another Git server.                |
-|                     | `FetchFromRemote`  | Refs under prefixes made to match another Git server; changed refs only. |
+|                     | `ListRemoteRefs`   | Another Git server's refs, and where its `HEAD` points.        |
+|                     | `FetchFromRemote`  | Refs under prefixes made to match another Git server, or named refs set to objects fetched by id; changed refs only. |
 | `CommitService`     | `CreateCommit`     | The new commit on a branch, made from file changes.            |
 
 ## Rules that catch people out
+
+**Name objects by id or by revision.** Every `ObjectService` id field has a
+`Revision { spec }` beside it (`main~1`, `v1.0:src`, a full id; no short ids or
+ranges). Set one, not both. The first response message echoes a
+`ResolvedRevision` with the id and the full refname it started from. Later
+`ListTree` and `ListCommits` pages hold to what the first page resolved.
 
 **A repository key is yours.** Enroute has no column for a name or an owner.
 It stores the key the application passed to `CreateRepository`, compares it
@@ -139,9 +148,9 @@ against a trunk, call `FindMergeBases` first and pass that commit as
 `DiffCommit.base_commit_id`. Against the tip of the trunk, everything that
 landed there since reads as a reversion.
 
-**Check `truncated` and `exhausted`.** `ListTree` and `DiffCommit` set
-`truncated` when they stopped at a server limit, and what arrived is then the
-first part of the answer. `FindMergeBases` sets `exhausted` to mean "unknown",
+**Check `truncated` and `exhausted`.** `DiffCommit` sets `truncated` when it
+stopped at a server limit, and what arrived is then the first part of the
+answer. `ListTree` sets it, with a `next_page_token`, when more pages follow. `FindMergeBases` sets `exhausted` to mean "unknown",
 not "no shared history".
 
 ## Generating a client

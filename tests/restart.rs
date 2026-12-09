@@ -53,8 +53,9 @@ fn files_with(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> {
 /// catalog of older versions go, and layers are fetched again.
 ///
 /// The old files are not read, so damage to them does not matter.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_restart_starts_with_an_empty_local_disk() {
+    let _clock = common::fast_forward(10);
     let git = Git::new();
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
@@ -105,8 +106,9 @@ async fn a_restart_starts_with_an_empty_local_disk() {
 ///
 /// It serves layers by range at once, and with no disk budget copies them
 /// whole in the background.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_fresh_node_copies_layers_in_the_background() {
+    let _clock = common::fast_forward(10);
     let git = Git::new();
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
@@ -147,9 +149,10 @@ fn layer_files(dir: &std::path::Path) -> Vec<(u64, u64)> {
 ///
 /// That holds for flushed and compacted layers, and after a restart (which
 /// links them again), so the layers are on disk once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn local_copies_are_links_to_a_local_store() {
     use std::os::unix::fs::MetadataExt;
+    let _clock = common::fast_forward(10);
     let git = Git::new();
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());

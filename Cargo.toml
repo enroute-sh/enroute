@@ -80,6 +80,8 @@ parking_lot.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 tempfile.workspace = true
 test-support = { path = "dev/test-support" }
+# Paused time, for cluster tests that wait out the nodes' timers.
+tokio = { workspace = true, features = ["test-util"] }
 tonic-prost.workspace = true
 tower = { workspace = true, features = ["util"] }
 
@@ -89,6 +91,7 @@ members = [
     "crates/api/types",
     "crates/api/signature",
     "crates/shared",
+    "crates/shardlog",
     "crates/ledger",
     "crates/compute",
     "dev/e2e",
@@ -97,7 +100,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -108,10 +111,10 @@ license = "Apache-2.0"
 incremental = false
 debug = "line-tables-only"
 
-# The ledger's shard log model checks (tests/shardlog_model.rs) explore
-# millions of states: optimized, they take seconds in a debug build's test run
-# instead of many minutes.
-[profile.dev.package.enroute-ledger]
+# The shard log model checks (crates/shardlog/tests/shardlog_model.rs)
+# explore millions of states: optimized, they take seconds in a debug build's
+# test run instead of many minutes.
+[profile.dev.package.enroute-shardlog]
 opt-level = 3
 
 [profile.dev.package.stateright]
@@ -154,6 +157,7 @@ enroute-api = { path = "crates/api/types" }
 enroute-signature = { path = "crates/api/signature" }
 
 enroute-shared = { path = "crates/shared" }
+enroute-shardlog = { path = "crates/shardlog" }
 enroute-ledger = { path = "crates/ledger" }
 enroute-compute = { path = "crates/compute" }
 

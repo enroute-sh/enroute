@@ -100,8 +100,9 @@ async fn the_default_format_names_what_a_push_creates() {
 
 /// Push, clone, fetch, shallow and v0 clones of a SHA-256 repository, over
 /// merged layers too; SHA-1 clients are refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn sha256_repositories_round_trip_through_git() {
+    let _clock = common::fast_forward(10);
     let server = server().await;
     let mut client = server.api_client();
     let made = client

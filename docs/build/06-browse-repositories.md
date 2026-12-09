@@ -19,8 +19,14 @@ Enroute answers these questions directly. One call per question:
 | One file | `GetObject`: a header, then the bytes |
 
 `ListTree` and `GetObject` stream, so what arrives is pages rather than an
-answer. `ListTree` stops at a server limit and sets `truncated`. Surface that state instead of
-rendering a partial directory as complete.
+answer. `ListTree` returns at most 50,000 entries per page and sets `truncated`
+and `next_page_token` when more follow. Surface that state, or ask for the next
+page, instead of rendering a partial directory as complete.
+
+Each of these calls also takes a `revision`, such as `main` or `main:src`,
+in place of an object id, and echoes the id it resolved to. This guide reads
+branch tips from `ListRefs` and passes ids. See
+[Revisions](../reference/the-contract.md#revisions).
 
 ## Add the reads
 
@@ -317,16 +323,17 @@ arrive as markup.
 
 ## Scope
 
-**There is no path filter and no single-path lookup.** `ListTree` walks the
-whole tree breadth first. A page showing one directory lists *that* directory's
-object, using the ID from that listing.
+**One directory at a time.** Without a `path`, `ListTree` walks the whole tree
+in git's order, a page at a time. A page showing one directory passes that directory as `path` and
+`depth: 1`, and gets each entry's `fileMode` and `size` with no blob read.
 
 **A path is bytes, not text.** Git stores a filename as bytes, so an invalid
 UTF-8 sequence arrives with replacements rather than failing the listing.
 
-**There is no search, no blame, and no rename detection.** None of these is a
-question the contract answers. Each wants an index your app builds for itself
-out of the documented reads.
+**There is no search and no blame.** Neither is a question the contract
+answers. Each wants an index your app builds for itself out of the documented
+reads. Renames are paired on request: see `renames` on
+[`DiffCommit`](../reference/the-contract.md#diffcommit).
 
 **It hides nothing.** Every ref this lists is one the caller may already fetch.
 Deciding who sees what is the `visible_refs` hook.

@@ -31,6 +31,7 @@ use prost::Message as _;
 use raft::prelude::ConfState;
 use raft_engine::LogBatch;
 
+use enroute_shardlog::{Appoint, Config};
 use enroute_shared::state::{RepoMeta, UPLOAD_GEN_WINDOW};
 use enroute_shared::version::{self, Version};
 
@@ -40,7 +41,6 @@ use crate::proto::{
 };
 
 use super::log_id;
-use super::shardlog::{Appoint, Config};
 
 /// How many replicas a repository's log has (fewer if there are fewer
 /// members).

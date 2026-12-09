@@ -31,7 +31,7 @@ message RepoKey {
 // writes on the wire or an empty string.
 message ObjectId {
   // Lowercase hex: 40 characters in a SHA-1 repository, 64 in a SHA-256 one
-  // (see `ObjectFormat`). An id of the other format names nothing there.
+  // (see `ObjectFormat`). An id of the other format is INVALID_ARGUMENT.
   //
   // Hex rather than raw bytes because a caller holds an id as hex already,
   // having read it from a listing — raw bytes would buy a smaller message at

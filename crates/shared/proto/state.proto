@@ -108,6 +108,9 @@ message Commit {
   // The proposer's time (Unix milliseconds): RepoMeta.ref_updated_ms of
   // each ref the commit sets. 0: unknown.
   uint64 updated_at_ms = 6;
+  // Point HEAD at this branch, which must exist. Only a request: the change
+  // carries the new HEAD as any HEAD move does. Empty: HEAD is left as is.
+  string set_head = 7;
 }
 
 // A layer a replacement removes.

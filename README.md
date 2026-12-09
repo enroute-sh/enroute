@@ -112,7 +112,7 @@ To run it in a container instead, use the published image:
 
 ```sh
 docker run --rm -p 8080:8080 -p 50051:50051 -v enroute-dev:/data \
-  ghcr.io/enroute-sh/enroute:0.4.1 dev --dir /data --host 0.0.0.0
+  ghcr.io/enroute-sh/enroute:0.4.2 dev --dir /data --host 0.0.0.0
 ```
 
 To build an application on Enroute with a coding agent, add our agent skills:

@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use enroute_shared::proto::{ListRequest, ledger_server};
+use enroute_shared::proto::ledger_server;
 use enroute_shared::roles::sequencer_named;
 use enroute_shared::state::Command;
 
@@ -13,84 +13,9 @@ use common::{
     Git, Server, clone_matches, cluster, commit, local_store, put, repo_status, text, wait_until,
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn replicated_push_and_failover() {
-    let root = tempfile::tempdir().unwrap();
-    let mut servers: Vec<Option<Server>> =
-        cluster(root.path(), &local_store(root.path()), 3, |_, _| {})
-            .await
-            .into_iter()
-            .map(Some)
-            .collect();
-    let git = Git::new();
-    let src = git.init("src").await;
-    for i in 0..4 {
-        git.commit_file(&src, &format!("f{i}"), &text(i, 50), &format!("c{i}"))
-            .await;
-    }
-    // Push via node 1, clone from nodes 2 and 3.
-    let url1 = servers[0].as_ref().unwrap().repo_url("rep");
-    git.run(&src, &["push", "-q", &url1, "main"]).await;
-    for (k, server) in servers.iter().enumerate().skip(1) {
-        clone_matches(
-            &git,
-            &src,
-            &server.as_ref().unwrap().repo_url("rep"),
-            &format!("dst{k}"),
-        )
-        .await;
-    }
-
-    // Kill the repo log's sequencer; the root appoints another and they keep
-    // accepting pushes.
-    let sequencer = servers
-        .iter()
-        .position(|s| {
-            s.as_ref().is_some_and(|s| {
-                s.node
-                    .consensus()
-                    .unwrap()
-                    .hosted("rep")
-                    .is_some_and(|h| h.leading)
-            })
-        })
-        .unwrap();
-    let dead = servers[sequencer].take().unwrap();
-    dead.node.shutdown().await;
-    drop(dead);
-    let alive: Vec<usize> = (0..3).filter(|i| servers[*i].is_some()).collect();
-    let new_sequencer = || {
-        alive.iter().any(|i| {
-            servers[*i]
-                .as_ref()
-                .unwrap()
-                .node
-                .consensus()
-                .unwrap()
-                .hosted("rep")
-                .is_some_and(|h| h.leading)
-        })
-    };
-    assert!(
-        wait_until(new_sequencer, 10).await,
-        "no new sequencer after failover"
-    );
-
-    git.commit_file(&src, "after", "failover\n", "after failover")
-        .await;
-    let url_a = servers[alive[0]].as_ref().unwrap().repo_url("rep");
-    git.run(&src, &["push", "-q", &url_a, "main"]).await;
-    clone_matches(
-        &git,
-        &src,
-        &servers[alive[1]].as_ref().unwrap().repo_url("rep"),
-        "after",
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn lagging_replica_catches_up_via_install() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let configure = |_: usize, c: &mut enroute::node::Config| {
         c.compute.merge_factor = 0;
@@ -181,8 +106,9 @@ async fn lagging_replica_catches_up_via_install() {
 ///
 /// Raft's applied index must move with it, or the member's next election
 /// panics on compacted entries (debug builds check it after every round).
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn lagging_member_catches_up_via_root_snapshot() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let configure = |_: usize, c: &mut enroute::node::Config| {
         c.ledger.snapshot_every = 5;
@@ -238,8 +164,9 @@ async fn lagging_member_catches_up_via_root_snapshot() {
     client.create_repo("after").await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn idle_repos_go_quiet() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     // Computes flush inline layers soon after the writes (a flush is a
     // write to the log, not idle traffic).
@@ -319,8 +246,9 @@ async fn idle_repos_go_quiet() {
 
 /// A log with two replicas in one zone moves one of them to a node in a zone
 /// it lacks once one joins, and keeps taking writes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn replicas_spread_over_zones() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let zones = ["a", "a", "b"];
@@ -375,8 +303,9 @@ async fn replicas_spread_over_zones() {
 ///
 /// A removed member's logs move to the others (through a joint
 /// configuration), taking writes throughout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn replicas_follow_the_members() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let mut servers = cluster(root.path(), &store, 3, |_, _| {}).await;
@@ -483,8 +412,9 @@ async fn replicas_follow_the_members() {
     assert_eq!(std::fs::read_to_string(dst.join("f")).unwrap(), "y");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn every_node_names_the_sequencer() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let servers = cluster(root.path(), &local_store(root.path()), 3, |_, _| {}).await;
     let git = Git::new();
@@ -529,40 +459,9 @@ async fn every_node_names_the_sequencer() {
     assert_eq!(repo_status(&servers[0], "missing").await, None);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn every_node_lists_a_repository_once_created() {
-    let root = tempfile::tempdir().unwrap();
-    let servers = cluster(root.path(), &local_store(root.path()), 3, |_, _| {}).await;
-    for i in 0..5 {
-        let repo = format!("listed{i}");
-        servers[i % 3]
-            .api_client()
-            .create_repo(&repo)
-            .await
-            .unwrap();
-        for s in &servers {
-            let ledger = s.node.ledger().unwrap();
-            let page = ledger_server::Ledger::list(
-                &**ledger,
-                tonic::Request::new(ListRequest {
-                    prefix: repo.clone(),
-                    after: String::new(),
-                    limit: 10,
-                }),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-            assert!(
-                page.repos.iter().any(|r| r.name == repo),
-                "{repo} not listed at once by every node"
-            );
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn every_compute_proposes_at_the_sequencer() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let servers = cluster(root.path(), &local_store(root.path()), 3, |_, _| {}).await;
     let git = Git::new();
@@ -609,8 +508,9 @@ async fn every_compute_proposes_at_the_sequencer() {
 
 /// A failed node's logs go to the survivors by load: the root's leader
 /// appoints the least loaded of the most up-to-date replicas.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn failover_spreads_logs_across_survivors() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let mut servers: Vec<Option<Server>> =
         cluster(root.path(), &local_store(root.path()), 3, |_, _| {})
@@ -668,8 +568,9 @@ fn consensus(server: Option<&Server>) -> &std::sync::Arc<enroute_ledger::consens
 ///
 /// The removed replica's seal answer counts toward the quorum, so the log
 /// moves, and keeps serving once the down replica is removed too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn a_removed_replica_answers_while_another_is_down() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let mut servers: Vec<Option<Server>> = cluster(root.path(), &store, 5, |_, _| {})

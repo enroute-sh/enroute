@@ -9,6 +9,10 @@
     clippy::too_many_lines,
     reason = "a test fails by panicking, on values it chose itself"
 )]
+#![expect(
+    clippy::disallowed_types,
+    reason = "the nodes are other processes, on real time"
+)]
 
 mod common;
 

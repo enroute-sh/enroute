@@ -17,7 +17,8 @@ There are two methods. Pick one with the user before anything else:
 | [Migrate to a new deployment](#migrate-to-a-new-deployment) | The new release does not read it (its notes say the storage format changed), or the user moves to another bucket or object store. |
 
 From 0.3 to 0.4 is a migration. See [Notes for 0.3 to 0.4](#notes-for-03-to-04).
-From 0.4.0 to 0.4.1 is an in-place upgrade. See
+From 0.4.0 to 0.4.1, and from 0.4.1 to 0.4.2, are in-place upgrades. See
+[Notes for 0.4.1 to 0.4.2](#notes-for-041-to-042) and
 [Notes for 0.4.0 to 0.4.1](#notes-for-040-to-041).
 
 Every node of a deployment runs the same release. There is no rolling upgrade
@@ -165,6 +166,31 @@ one.
 - **`UNAVAILABLE`.** The new deployment cannot reach the old Git URL, or the
   URL's host name resolves to a private address and needs
   `git.allow_private_remotes`.
+
+## Notes for 0.4.1 to 0.4.2
+
+- 0.4.2 reads what 0.4.1 wrote. Upgrade in place.
+- A `ledger` or `both` node exits with status 70 when its consensus engine
+  fails, where 0.4.1 kept running and failed every repository call. Check
+  that a supervisor restarts each node, such as systemd with
+  `Restart=on-failure` or Kubernetes, and tell the user if none does.
+- At startup, a `ledger` or `both` node drops log entries that its log store
+  kept from before a log's start, a workaround for tikv/raft-engine#418. The
+  `info` line
+  `dropping log entries the log store kept before the log's start` is
+  expected and is not an error.
+- 0.4.2 adds the configuration key `git.max_pack_size`. It is unset by
+  default, so packs of any size are taken, as in 0.4.1. A 0.4.1 node refuses
+  the key, so add it only after every node runs 0.4.2.
+- `git.allow_private_remotes` does not apply to a call that sets the new
+  `Remote.address_overrides`. Such a call may dial `http` and private
+  addresses. Tell the user if their application passes remotes from
+  untrusted input.
+- The proto files add calls and fields. `ListTree` lists in
+  `git ls-tree -r -t` order instead of breadth first, and `DiffCommit` now
+  reports mode-only and submodule changes, whose submodule side `GetObject`
+  cannot read. Tell the user to generate their clients again and to read the
+  notes in `docs/operate/upgrades.md`.
 
 ## Notes for 0.4.0 to 0.4.1
 

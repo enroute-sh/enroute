@@ -20,6 +20,11 @@ pub(crate) struct OracleDaemon {
 impl OracleDaemon {
     /// Spawn a `git daemon` serving a fresh bare `format` repo rooted at `tmp` and
     /// block until it is ready to serve the git protocol.
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "waits on a git daemon process, outside the runtime"
+    )]
     pub(crate) fn spawn(tmp: &std::path::Path, format: crate::model::Format) -> Self {
         let daemon_base = tmp.join("daemon-base");
         let oracle_repo = daemon_base.join("repo.git");

@@ -11,7 +11,8 @@ use enroute_api::api::v1alpha1::{
     path_change,
 };
 
-use crate::contract::wire::{parse_oid, parse_repo, wire_oid};
+use crate::contract::wire::{parse_oid, wire_oid};
+use crate::git::oid::ObjectFormat;
 use crate::query::{self, Expected, FileMode, Identity, NewCommit, PathChange, PathEdit};
 
 use super::{Api, internal};
@@ -30,8 +31,10 @@ impl CommitService for Api {
         request: Request<CreateCommitRequest>,
     ) -> Result<Response<CreateCommitResponse>, Status> {
         let request = request.into_inner();
-        let key = parse_repo(request.repo.as_ref())?;
-        let commit = parse_commit(request, now()?)?;
+        // Opened first so the expected commit is read in the repository's
+        // format, and a missing repository is `NOT_FOUND` before all else.
+        let (key, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let commit = parse_commit(request, now()?, snap.format())?;
         let created = query::create_commit(&self.compute, key.as_str(), &commit).await?;
         Ok(Response::new(CreateCommitResponse {
             commit_id: Some(wire_oid(created.commit)),
@@ -51,7 +54,11 @@ fn now() -> Result<i64, Status> {
 }
 
 /// The commit a call asks for, with its defaults filled in.
-fn parse_commit(request: CreateCommitRequest, now: i64) -> Result<NewCommit, Status> {
+fn parse_commit(
+    request: CreateCommitRequest,
+    now: i64,
+    format: ObjectFormat,
+) -> Result<NewCommit, Status> {
     let author = request
         .author
         .ok_or_else(|| Status::invalid_argument("author is required"))?;
@@ -61,7 +68,7 @@ fn parse_commit(request: CreateCommitRequest, now: i64) -> Result<NewCommit, Sta
         .map_or_else(|| author.clone(), |who| identity(who, now));
     Ok(NewCommit {
         branch: request.branch,
-        expected: expected(request.expected_old_commit)?,
+        expected: expected(request.expected_old_commit, format)?,
         message: request.message,
         author,
         committer,
@@ -85,14 +92,14 @@ fn identity(who: WireIdentity, now: i64) -> Identity {
     }
 }
 
-fn expected(expected: Option<ExpectedOldCommit>) -> Result<Expected, Status> {
+fn expected(expected: Option<ExpectedOldCommit>, format: ObjectFormat) -> Result<Expected, Status> {
     let Some(expected) = expected else {
         return Ok(Expected::Any);
     };
     match expected.expectation {
         Some(Expectation::Absent(_)) => Ok(Expected::Absent),
         Some(Expectation::CommitId(id)) => {
-            let oid = parse_oid(&id)?;
+            let oid = parse_oid(&id, format)?;
             if oid.is_zero() {
                 return Err(Status::invalid_argument(
                     "expected_old_commit.commit_id is the zero id: set absent instead",
@@ -162,7 +169,7 @@ mod tests {
 
     #[test]
     fn the_committer_is_the_author_at_the_time_of_the_call() {
-        let commit = parse_commit(request(), 1_700_000_000).unwrap();
+        let commit = parse_commit(request(), 1_700_000_000, ObjectFormat::Sha1).unwrap();
         assert_eq!(commit.author.seconds, 1_700_000_000);
         assert_eq!(commit.committer, commit.author);
         assert_eq!(commit.expected, Expected::Any);
@@ -176,6 +183,7 @@ mod tests {
                 ..request()
             },
             0,
+            ObjectFormat::Sha1,
         )
         .unwrap_err();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
@@ -188,15 +196,22 @@ mod tests {
                 expectation: Some(Expectation::CommitId(ObjectId { hex: hex.into() })),
             })
         };
-        assert!(matches!(expected(at(&"1".repeat(40))), Ok(Expected::At(_))));
-        expected(at(&"0".repeat(40))).unwrap_err();
-        expected(Some(ExpectedOldCommit { expectation: None })).unwrap_err();
+        let sha1 = ObjectFormat::Sha1;
+        assert!(matches!(
+            expected(at(&"1".repeat(40)), sha1),
+            Ok(Expected::At(_))
+        ));
+        expected(at(&"0".repeat(40)), sha1).unwrap_err();
+        expected(Some(ExpectedOldCommit { expectation: None }), sha1).unwrap_err();
         assert_eq!(
-            expected(Some(ExpectedOldCommit {
-                expectation: Some(Expectation::Absent(
-                    enroute_api::api::v1alpha1::expected_old_commit::Absent {}
-                )),
-            }))
+            expected(
+                Some(ExpectedOldCommit {
+                    expectation: Some(Expectation::Absent(
+                        enroute_api::api::v1alpha1::expected_old_commit::Absent {}
+                    )),
+                }),
+                sha1
+            )
             .unwrap(),
             Expected::Absent
         );

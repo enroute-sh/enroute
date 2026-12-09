@@ -2,8 +2,8 @@
 //!
 //! Every repository has its own log whose state machine is that
 //! repository's refs and layer manifest, on (up to) three replicas, one of
-//! them its sequencer (see `repo`, and the [`shardlog`] module's model of the
-//! protocol). Which repositories exist, in which incarnation, where their
+//! them its sequencer (see `repo`, and the [`enroute_shardlog`] crate's model
+//! of the protocol). Which repositories exist, in which incarnation, where their
 //! logs are, and who the members are is the root log's state machine
 //! ([`root`]), a raft-rs group (`TiKV`'s port of etcd/raft) hosted by every
 //! node; its leader hands logs to new sequencers when theirs fail (see
@@ -21,7 +21,6 @@ mod engine;
 mod repo;
 pub(crate) mod root;
 mod root_store;
-pub mod shardlog;
 mod stats;
 mod transport;
 

@@ -12,15 +12,19 @@
 
 mod commit;
 mod refs;
+mod renames;
+mod revision;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 
 use crate::compute::{Compute, is_not_found};
-use crate::git::object::{Signature, parse_commit, tree_entries};
+use crate::git::object::{EntryMode, Signature, parse_commit, tree_entries};
 use crate::git::oid::{Kind, ObjectFormat, Oid};
 use crate::repo::graph::{first_parents, paint_down_to_common, reaches};
 use crate::repo::machine::peel as read_peeled;
@@ -29,12 +33,18 @@ use crate::repo::view::{DenseId, Snapshot};
 
 pub(crate) use self::commit::{Expected, FileMode, NewCommit, PathChange, PathEdit, create_commit};
 pub(crate) use self::refs::RefView;
+pub(crate) use self::renames::Similarity;
+pub(crate) use self::revision::{peel_tags, resolve_revision};
 
 /// Commits in one history page, at most.
 pub(crate) const COMMIT_PAGE_LIMIT: u32 = 100;
 
+/// How many commits one page of a path's history walks at most, whether or
+/// not they touched it: a page can come back short, or empty, with a token.
+const PATH_SCAN_LIMIT: usize = 100_000;
+
 /// Entries in one tree listing, at most.
-const TREE_ENTRY_LIMIT: usize = 50_000;
+const TREE_ENTRY_LIMIT: u32 = 50_000;
 
 /// Changed paths in one diff, at most.
 pub(crate) const DIFF_CHANGE_LIMIT: usize = 50_000;
@@ -61,6 +71,10 @@ pub enum Error {
         /// What the call takes in its place, such as "a diff is of a commit".
         role: &'static str,
     },
+    /// The object has no such path under it.
+    NoPath(String),
+    /// The revision names no ref, or walks past a root commit.
+    NoRevision(String),
     /// The request does not describe something git takes.
     Invalid(String),
     /// The branch is not where the request expected it.
@@ -80,6 +94,8 @@ impl fmt::Display for Error {
             Error::WrongKind { oid, kind, role } => {
                 write!(f, "{oid} is a {}, and {role}", kind.name())
             }
+            Error::NoPath(path) => write!(f, "no path {path}"),
+            Error::NoRevision(rev) => write!(f, "no revision {rev}"),
             Error::Invalid(why) | Error::Moved(why) => f.write_str(why),
             Error::Contended(what) => write!(f, "other writers kept moving {what}"),
             Error::Failed(e) => write!(f, "{e:#}"),
@@ -240,36 +256,144 @@ pub(crate) fn page_limit(asked: u32, max: u32) -> u32 {
     if asked == 0 { max } else { max.min(asked) }
 }
 
-/// `tip` and its first parents, at most `limit` (see [`page_limit`]) commits.
+/// `tip` and its first parents, at most `limit` (see [`page_limit`]) commits;
+/// with a `path`, only those that changed what is at it, from at most
+/// [`PATH_SCAN_LIMIT`] walked.
 ///
 /// # Errors
 ///
-/// `tip` is not a stored commit, or a read failed.
+/// `tip` is not a stored commit, `path` is misspelled, or a read failed.
 pub(crate) async fn list_commits(
     snap: &Arc<Snapshot>,
     tip: Oid,
     limit: u32,
+    path: &[u8],
 ) -> Result<CommitPage, Error> {
     let limit = usize::try_from(page_limit(limit, COMMIT_PAGE_LIMIT)).unwrap_or(usize::MAX);
+    let names = revision::path_names(path)?;
+    let walk = if names.is_empty() {
+        limit
+    } else {
+        PATH_SCAN_LIMIT
+    };
     let walked = blocking(snap, move |s| match s.lookup_kind(&tip, Kind::Commit) {
-        Some(d) => first_parents(s, d, limit.saturating_add(1)),
+        Some(d) => first_parents(s, d, walk.saturating_add(1)),
         None => Ok(Vec::new()),
     })
     .await?;
     if walked.is_empty() {
         return Err(not_a_commit(snap, tip, "a history starts at a commit"));
     }
-    let page = walked.get(..limit).unwrap_or(walked.as_slice());
+    let (page, next) = if names.is_empty() {
+        let page = walked.get(..limit).unwrap_or(walked.as_slice());
+        (page.to_vec(), walked.get(limit).copied())
+    } else {
+        touching(snap, &walked, &names, limit).await?
+    };
     let read = snap.load_many(page.iter().copied()).await?;
     let mut commits = Vec::with_capacity(page.len());
-    for d in page {
+    for d in &page {
         let data = read.get(d).context("commit not read")?;
         commits.push(commit_details(snap.oid(*d), data)?);
     }
     Ok(CommitPage {
         commits,
-        next: walked.get(limit).map(|d| snap.oid(*d)),
+        next: next.map(|d| snap.oid(d)),
     })
+}
+
+/// Of `walked`, a first-parent run, the commits whose entry at the path
+/// `names` differs from their first parent's, at most `limit`, and where
+/// the walk resumes. A root commit counts when the path is in it. The last
+/// of `walked` is compared only when it is a root: otherwise the walk
+/// stopped short of its parent, and resumes there. The run is read a window
+/// at a time, so a page that fills early reads no further.
+async fn touching(
+    snap: &Arc<Snapshot>,
+    walked: &[DenseId],
+    names: &[&[u8]],
+    limit: usize,
+) -> Result<(Vec<DenseId>, Option<DenseId>)> {
+    let window = limit.saturating_mul(2).max(64);
+    let mut page = Vec::new();
+    let mut start = 0usize;
+    loop {
+        // One past the window, to compare its last commit with.
+        let end = start
+            .saturating_add(window)
+            .saturating_add(1)
+            .min(walked.len());
+        let run = walked.get(start..end).unwrap_or_default();
+        let at = entries_at(snap, run, names).await?;
+        let changed = run
+            .iter()
+            .zip(at.iter().zip(at.iter().skip(1)))
+            .enumerate()
+            .filter(|(_, (_, (here, before)))| here != before);
+        for (i, (d, _)) in changed {
+            page.push(*d);
+            if page.len() >= limit {
+                return Ok((page, walked.get(start + i + 1).copied()));
+            }
+        }
+        if end < walked.len() {
+            // The run's last commit is compared in the next run.
+            start = end - 1;
+            continue;
+        }
+        return Ok(match (run.last(), at.last()) {
+            (Some(d), _) if snap.commit(*d).is_some_and(|c| !c.parents.is_empty()) => {
+                (page, Some(*d))
+            }
+            (Some(d), Some(Some(_))) => {
+                page.push(*d);
+                (page, None)
+            }
+            _ => (page, None),
+        });
+    }
+}
+
+/// The [`Side`] at the path `names` in each of `commits`, one tree level at
+/// a time, so each level's trees are read together and each distinct tree
+/// once. The mode counts, as `git log -- <path>` counts a `chmod +x`.
+async fn entries_at(
+    snap: &Arc<Snapshot>,
+    commits: &[DenseId],
+    names: &[&[u8]],
+) -> Result<Vec<Option<Side>>> {
+    let mut at: Vec<Option<Side>> = commits
+        .iter()
+        .map(|d| {
+            snap.commit(*d)
+                .map(|c| (snap.oid(c.tree), EntryMode::TREE.0))
+        })
+        .collect();
+    for name in names {
+        let trees: Vec<Oid> = at
+            .iter()
+            .flatten()
+            .map(|(oid, _)| *oid)
+            .collect::<HashSet<Oid>>()
+            .into_iter()
+            .filter(|o| snap.lookup_kind(o, Kind::Tree).is_some())
+            .collect();
+        let found: HashMap<Oid, Option<Side>> = read_tree_data(snap, &trees)
+            .await?
+            .into_iter()
+            .map(|(tree, data)| {
+                let entry = tree_entries(snap.format(), &data)
+                    .filter_map(Result::ok)
+                    .find(|e| e.name == *name)
+                    .map(|e| (e.oid, e.mode.canonical().0));
+                (tree, entry)
+            })
+            .collect();
+        for slot in &mut at {
+            *slot = slot.and_then(|(o, _)| found.get(&o).copied().flatten());
+        }
+    }
+    Ok(at)
 }
 
 /// Why `oid`, which the call takes as `role`, cannot start a walk over
@@ -297,6 +421,20 @@ pub(crate) async fn get_object(
     Ok((snap.kind(d), snap.load(d).await?))
 }
 
+/// Indexed sizes avoid decoding object contents.
+pub(crate) async fn stat_objects(
+    snap: &Arc<Snapshot>,
+    oids: Vec<Oid>,
+) -> Result<Vec<Option<(Kind, u64)>>> {
+    blocking(snap, move |snap| {
+        Ok(oids
+            .iter()
+            .map(|oid| snap.lookup(oid).map(|id| (snap.kind(id), snap.size(id))))
+            .collect())
+    })
+    .await
+}
+
 /// One path a tree listing names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeItem {
@@ -304,57 +442,223 @@ pub(crate) struct TreeItem {
     pub path: Vec<u8>,
     /// What the entry names.
     pub oid: Oid,
-    /// A directory, not a file.
-    pub is_tree: bool,
+    /// A tree, a blob, or (a submodule) the commit it pins, which is not
+    /// stored here.
+    pub kind: Kind,
+    /// Git's mode for the entry, as the tree stores it.
+    pub mode: u32,
+    /// A blob's decoded size; zero for anything else.
+    pub size: u64,
 }
 
-/// Every path under a tree, one level per depth.
+/// Which part of a tree a listing covers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TreeListing {
-    /// Breadth first.
-    pub levels: Vec<Vec<TreeItem>>,
-    /// The listing stopped at its entry limit with more to name.
-    pub truncated: bool,
+pub(crate) struct TreeScope {
+    /// The directory to list, `/`-joined from the root; empty is the root.
+    pub path: Vec<u8>,
+    /// How many levels below `path` to name; zero is all of them.
+    pub depth: u32,
+    /// Name submodules too.
+    pub submodules: bool,
 }
 
-/// Every path under `start` (a tree, or a commit's root tree), breadth first,
-/// at most `entry_limit` of them; gitlinks are left out.
+/// One page of a tree listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreePage {
+    /// In git's order: each directory just before what is in it.
+    pub items: Vec<TreeItem>,
+    /// The last of `items` relative to `scope.path`, when more follow it.
+    pub next: Option<Vec<u8>>,
+}
+
+/// One directory the walk is in: its tree, the path it is at, which of its
+/// children comes next, and how deep its children are below the listing.
+struct Open {
+    tree: Oid,
+    prefix: Vec<u8>,
+    next: usize,
+    depth: u32,
+}
+
+/// The tree a listing of `path` in `start` (a tree, or a commit's root tree)
+/// lists.
 ///
 /// # Errors
 ///
-/// `start` is not a stored tree or commit, or a read failed.
-pub(crate) async fn list_tree(snap: &Arc<Snapshot>, start: Oid) -> Result<TreeListing, Error> {
+/// `start` is not a stored tree or commit, `path` is not a directory in it,
+/// or a read failed.
+pub(crate) async fn listed_tree(
+    snap: &Arc<Snapshot>,
+    start: Oid,
+    path: &[u8],
+) -> Result<Oid, Error> {
     let root = root_tree(snap, start).await?;
-    let mut trees: HashMap<Oid, Vec<Child>> = HashMap::new();
-    let mut seen: HashSet<Oid> = HashSet::from_iter([root]);
-    let mut frontier = vec![root];
-    read_trees(snap, &frontier, &mut trees).await?;
-    let mut found = 1usize;
-    // Every distinct tree, a level at a time, until a level takes the count
-    // past the limit, so the truncation point does not depend on walk order.
-    loop {
-        let next: Vec<Oid> = frontier
-            .iter()
-            .filter_map(|t| trees.get(t))
-            .flatten()
-            .filter(|c| c.is_tree && seen.insert(c.oid))
-            .map(|c| c.oid)
-            .collect();
-        if next.is_empty() {
-            break;
-        }
-        read_trees(snap, &next, &mut trees).await?;
-        found += next.len();
-        if found > TREE_ENTRY_LIMIT {
-            break;
-        }
-        frontier = next;
+    match revision::entry_at(snap, root, path).await? {
+        (tree, Kind::Tree) => Ok(tree),
+        _ => Err(Error::Invalid(format!(
+            "{} is not a directory, and a listing is of one",
+            String::from_utf8_lossy(path)
+        ))),
     }
-    Ok(
-        tokio::task::spawn_blocking(move || levels(&trees, root, TREE_ENTRY_LIMIT))
-            .await
-            .map_err(anyhow::Error::from)?,
-    )
+}
+
+/// The paths under tree `dir`, which is at `scope.path` (see
+/// [`listed_tree`]), in git's order (`git ls-tree -r -t`), `scope.depth`
+/// levels of them, at most `limit` (see [`page_limit`]); gitlinks only when
+/// `scope.submodules` asks. With `after`, the page starts after that path of
+/// an earlier page of `dir`.
+///
+/// # Errors
+///
+/// `dir` is not a stored tree, `after` is not a path of this listing, or a
+/// read failed.
+pub(crate) async fn list_tree(
+    snap: &Arc<Snapshot>,
+    dir: Oid,
+    scope: &TreeScope,
+    limit: u32,
+    after: Option<Vec<u8>>,
+) -> Result<TreePage, Error> {
+    let limit = usize::try_from(page_limit(limit, TREE_ENTRY_LIMIT)).unwrap_or(usize::MAX);
+    let stale = || Error::Invalid("the page token is not from this listing".into());
+    revision::path_names(&scope.path)?;
+    // `dir` comes from a page token on every page after the first.
+    if snap.lookup_kind(&dir, Kind::Tree).is_none() {
+        return Err(stale());
+    }
+    let mut trees: HashMap<Oid, Vec<Child>> = HashMap::new();
+    read_trees(snap, &[dir], &mut trees).await?;
+    let mut open = vec![Open {
+        tree: dir,
+        prefix: scope.path.clone(),
+        next: 0,
+        depth: 1,
+    }];
+    if let Some(last) = after {
+        // Back to where the last page stopped: in each directory on its path,
+        // the child after the one the path goes through.
+        let names: Vec<&[u8]> = last.split(|b| *b == b'/').collect();
+        for (i, name) in names.iter().enumerate() {
+            let top = open.last_mut().ok_or_else(stale)?;
+            let at = trees
+                .get(&top.tree)
+                .and_then(|children| children.iter().position(|c| c.name == *name))
+                .ok_or_else(stale)?;
+            top.next = at + 1;
+            let below = i + 1 < names.len();
+            if !enter(snap, &mut trees, &mut open, scope, limit).await? && below {
+                return Err(stale());
+            }
+        }
+    }
+    let mut page = TreePage {
+        items: Vec::new(),
+        next: None,
+    };
+    while let Some(top) = open.last_mut() {
+        let Some(c) = trees.get(&top.tree).and_then(|cs| cs.get(top.next)) else {
+            open.pop();
+            continue;
+        };
+        top.next += 1;
+        if c.is_commit && !scope.submodules {
+            continue;
+        }
+        if page.items.len() == limit {
+            page.next = page
+                .items
+                .last()
+                .map(|item| relative(&scope.path, &item.path));
+            return Ok(page);
+        }
+        let kind = EntryMode(c.mode).kind().unwrap_or(Kind::Commit);
+        page.items.push(TreeItem {
+            path: join(&top.prefix, &c.name),
+            oid: c.oid,
+            kind,
+            mode: c.mode,
+            // By kind, a lookup searches one section of the index, not each in turn.
+            size: (kind == Kind::Blob)
+                .then(|| snap.lookup_kind(&c.oid, Kind::Blob).map(|d| snap.size(d)))
+                .flatten()
+                .unwrap_or(0),
+        });
+        let left = limit.saturating_sub(page.items.len());
+        enter(snap, &mut trees, &mut open, scope, left).await?;
+    }
+    Ok(page)
+}
+
+/// Open the child of the top directory just passed (`next - 1`) when it is a
+/// directory the listing goes into, reading it and the directories after it
+/// there in one batch, as many as a page with `room` entries left can reach.
+/// Whether it was opened.
+async fn enter(
+    snap: &Arc<Snapshot>,
+    trees: &mut HashMap<Oid, Vec<Child>>,
+    open: &mut Vec<Open>,
+    scope: &TreeScope,
+    room: usize,
+) -> Result<bool, Error> {
+    let Some(top) = open.last() else {
+        return Ok(false);
+    };
+    let children = trees.get(&top.tree).map_or(&[][..], Vec::as_slice);
+    let Some(c) = top.next.checked_sub(1).and_then(|i| children.get(i)) else {
+        return Ok(false);
+    };
+    if !c.is_tree || (scope.depth != 0 && top.depth >= scope.depth) {
+        return Ok(false);
+    }
+    let (tree, prefix, depth) = (c.oid, join(&top.prefix, &c.name), top.depth + 1);
+    if !trees.contains_key(&tree) {
+        // Each directory is an entry, so a page reaches no more of them.
+        let mut budget = room.max(1);
+        let mut batch: Vec<Oid> = children
+            .get(top.next - 1..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|c| c.is_tree && !trees.contains_key(&c.oid))
+            .map(|c| c.oid)
+            .take(budget)
+            .collect();
+        // Read what is below the batch a level at a time too, so a listing
+        // costs a read per level rather than one per directory.
+        let mut level = depth;
+        while !batch.is_empty() {
+            read_trees(snap, &batch, trees).await?;
+            budget = budget.saturating_sub(batch.len());
+            if budget == 0 || (scope.depth != 0 && level >= scope.depth) {
+                break;
+            }
+            let mut seen = HashSet::new();
+            batch = batch
+                .iter()
+                .filter_map(|t| trees.get(t))
+                .flatten()
+                .filter(|c| c.is_tree && !trees.contains_key(&c.oid) && seen.insert(c.oid))
+                .map(|c| c.oid)
+                .take(budget)
+                .collect();
+            level += 1;
+        }
+    }
+    open.push(Open {
+        tree,
+        prefix,
+        next: 0,
+        depth,
+    });
+    Ok(true)
+}
+
+/// `path` below the listing's directory `dir`.
+fn relative(dir: &[u8], path: &[u8]) -> Vec<u8> {
+    if dir.is_empty() {
+        path.to_vec()
+    } else {
+        path.get(dir.len() + 1..).unwrap_or_default().to_vec()
+    }
 }
 
 /// The tree a listing starts at.
@@ -371,53 +675,31 @@ async fn root_tree(snap: &Arc<Snapshot>, start: Oid) -> Result<Oid, Error> {
     }
 }
 
-/// The paths under `root` in the trees read: a tree that was not read ends its
-/// branch quietly.
-fn levels(trees: &HashMap<Oid, Vec<Child>>, root: Oid, entry_limit: usize) -> TreeListing {
-    let mut walk = TreeListing::default();
-    let mut level: Vec<(Vec<u8>, Oid)> = vec![(Vec::new(), root)];
-    let mut named = 0usize;
-    while !level.is_empty() {
-        let mut entries = Vec::new();
-        let mut next = Vec::new();
-        for (prefix, oid) in level {
-            let Some(children) = trees.get(&oid) else {
-                continue;
-            };
-            for c in children.iter().filter(|c| !c.is_commit) {
-                let path = join(&prefix, &c.name);
-                next.extend(c.is_tree.then(|| (path.clone(), c.oid)));
-                entries.push(TreeItem {
-                    path,
-                    oid: c.oid,
-                    is_tree: c.is_tree,
-                });
-            }
-        }
-        if named + entries.len() > entry_limit {
-            entries.truncate(entry_limit.saturating_sub(named));
-            walk.levels.push(entries);
-            walk.truncated = true;
-            return walk;
-        }
-        named += entries.len();
-        if !entries.is_empty() {
-            walk.levels.push(entries);
-        }
-        level = next;
-    }
-    walk
-}
-
 /// One file a diff found changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileChange {
     /// From the root, `/`-joined, in git's raw bytes.
     pub path: Vec<u8>,
-    /// The blob before; `None` when the path is new.
-    pub old: Option<Oid>,
-    /// The blob after; `None` when the path is gone.
-    pub new: Option<Oid>,
+    /// The entry before; `None` when the path is new.
+    pub old: Option<ChangedEntry>,
+    /// The entry after; `None` when the path is gone.
+    pub new: Option<ChangedEntry>,
+    /// Where `old` was, for a rename.
+    pub old_path: Option<Vec<u8>>,
+    /// How alike a rename's sides are, from 1 to 100; zero otherwise.
+    pub similarity_percent: u32,
+}
+
+/// One side of a [`FileChange`]: a blob, or a submodule's commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangedEntry {
+    pub oid: Oid,
+    /// [`Kind::Blob`], or [`Kind::Commit`] for a submodule.
+    pub kind: Kind,
+    /// Git's mode, canonical as git compares it.
+    pub mode: u32,
+    /// A blob's decoded size; `None` for a submodule or a blob not stored.
+    pub size: Option<u64>,
 }
 
 /// The files that differ between two commits.
@@ -427,21 +709,70 @@ pub(crate) struct CommitDiff {
     pub changes: Vec<FileChange>,
     /// The diff stopped at a limit, so `changes` is a prefix of the answer.
     pub truncated: bool,
+    /// Rename pairing stopped comparing contents at a limit.
+    pub renames_incomplete: bool,
+}
+
+/// The paths a diff is limited to: each, and what is under it; none is
+/// every path.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Selection(BTreeSet<Vec<u8>>);
+
+impl Selection {
+    /// `paths`, each spelled as [`revision::path_names`] takes it.
+    ///
+    /// # Errors
+    ///
+    /// A path is misspelled.
+    pub(crate) fn new(paths: impl IntoIterator<Item = Vec<u8>>) -> Result<Self, Error> {
+        let paths: BTreeSet<Vec<u8>> = paths.into_iter().collect();
+        for path in &paths {
+            revision::path_names(path)?;
+        }
+        Ok(Self(paths))
+    }
+
+    /// `path` is selected, or under a selected path.
+    fn holds(&self, path: &[u8]) -> bool {
+        // The root, each directory on the way, and the path itself.
+        self.0.is_empty()
+            || (0..=path.len())
+                .filter(|&end| end == 0 || end == path.len() || path.get(end) == Some(&b'/'))
+                .any(|end| path.get(..end).is_some_and(|p| self.0.contains(p)))
+    }
+
+    /// The directory at `path` holds something selected.
+    fn enters(&self, path: &[u8]) -> bool {
+        let mut under = path.to_vec();
+        under.push(b'/');
+        // Every path under `under` sorts in one run that starts at it.
+        self.holds(path)
+            || self
+                .0
+                .range::<[u8], _>((Bound::Included(under.as_slice()), Bound::Unbounded))
+                .next()
+                .is_some_and(|p| p.starts_with(&under))
+    }
 }
 
 /// The files that differ between `commit` and `base`, or its first parent
-/// when there is no base (a root commit is diffed against nothing).
+/// when there is no base (a root commit is diffed against nothing), at the
+/// paths `selection` holds, with renames at least `renames` alike paired.
 ///
-/// No renames, gitlinks or mode-only changes; a path that turns from file to
+/// A change of mode alone is a change, and a submodule is a path whose
+/// entry names a commit. A path that turns from a file or a submodule to a
 /// directory, or back, is both a removal and an addition.
 ///
 /// # Errors
 ///
-/// `commit` or `base` is not a stored commit, or a read failed.
+/// `commit` or `base` is not a stored commit, a blob to compare is not
+/// stored, or a read failed.
 pub(crate) async fn diff_commit(
     snap: &Arc<Snapshot>,
     commit: Oid,
     base: Option<Oid>,
+    selection: Selection,
+    renames: Option<Similarity>,
 ) -> Result<CommitDiff, Error> {
     const OF: &str = "a diff is of a commit";
     let older = if let Some(base) = base {
@@ -467,8 +798,23 @@ pub(crate) async fn diff_commit(
         Some(o) => Some(commit_tree(snap, o).await?),
         None => None,
     };
-    let diff = diff_trees(snap, old_root, new_root).await?;
-    Ok(changed_files(diff))
+    let diff = diff_trees(snap, old_root, new_root, Arc::new(selection)).await?;
+    let complete = diff.unreadable.is_empty();
+    let mut changes = changed_files(snap, diff);
+    let mut renames_incomplete = false;
+    if let Some(min) = renames {
+        let paired = renames::pair(snap, changes, min).await?;
+        (changes, renames_incomplete) = (paired.changes, paired.incomplete);
+    }
+    // The API sends paths as strings, and sorted them as strings.
+    changes.sort_by_cached_key(|c| String::from_utf8_lossy(&c.path).into_owned());
+    let truncated = changes.len() > DIFF_CHANGE_LIMIT || !complete;
+    changes.truncate(DIFF_CHANGE_LIMIT);
+    Ok(CommitDiff {
+        changes,
+        truncated,
+        renames_incomplete,
+    })
 }
 
 /// The root tree of a stored commit.
@@ -485,6 +831,7 @@ struct Child {
     oid: Oid,
     is_tree: bool,
     is_commit: bool,
+    mode: u32,
     name: Vec<u8>,
 }
 
@@ -497,6 +844,7 @@ fn children(format: ObjectFormat, data: &[u8]) -> Vec<Child> {
                 oid: e.oid,
                 is_tree: e.mode.is_tree(),
                 is_commit: e.mode.is_gitlink(),
+                mode: e.mode.0,
                 name: e.name.to_vec(),
             })
         })
@@ -535,26 +883,28 @@ async fn read_tree_data(snap: &Arc<Snapshot>, oids: &[Oid]) -> Result<HashMap<Oi
 /// One pass of a diff over the trees read so far.
 #[derive(Debug, Default)]
 struct TreeDiff {
-    /// Paths whose content differs: (path, is a tree, old, new).
-    changes: Vec<(Vec<u8>, bool, Option<Oid>, Oid)>,
+    /// Paths whose content or mode differs: (path, is a tree, old, new).
+    changes: Vec<(Vec<u8>, bool, Option<Side>, Side)>,
     /// Paths that are gone: (path, was a tree, old).
-    removals: Vec<(Vec<u8>, bool, Oid)>,
+    removals: Vec<(Vec<u8>, bool, Side)>,
     /// Trees the pass needed and did not have, each once.
     unreadable: Vec<Oid>,
 }
 
-/// Diff two trees, reading what each pass lacked, until a pass needs nothing
-/// more or [`DIFF_TREE_READ_LIMIT`] trees are read; the rounds decide where a
-/// diff stops.
+/// Diff two trees at the paths `selection` holds, reading what each pass
+/// lacked, until a pass needs nothing more or [`DIFF_TREE_READ_LIMIT`] trees
+/// are read; the rounds decide where a diff stops.
 async fn diff_trees(
     snap: &Arc<Snapshot>,
     old_root: Option<Oid>,
     new_root: Oid,
+    selection: Arc<Selection>,
 ) -> Result<TreeDiff> {
     let mut read: HashMap<Oid, Vec<Child>> = HashMap::new();
     loop {
+        let selection = Arc::clone(&selection);
         let (diff, back) = tokio::task::spawn_blocking(move || {
-            let diff = diff_pass(&read, old_root, new_root);
+            let diff = diff_pass(&read, old_root, new_root, &selection);
             (diff, read)
         })
         .await?;
@@ -566,9 +916,14 @@ async fn diff_trees(
     }
 }
 
-/// One pass: every path that differs under the trees in `read`, removals
-/// included, and the trees it could not descend into.
-fn diff_pass(read: &HashMap<Oid, Vec<Child>>, old_root: Option<Oid>, new_root: Oid) -> TreeDiff {
+/// One pass: every path `selection` holds that differs under the trees in
+/// `read`, removals included, and the trees it could not descend into.
+fn diff_pass(
+    read: &HashMap<Oid, Vec<Child>>,
+    old_root: Option<Oid>,
+    new_root: Oid,
+    selection: &Selection,
+) -> TreeDiff {
     let mut out = TreeDiff::default();
     if old_root == Some(new_root) {
         return out;
@@ -591,30 +946,37 @@ fn diff_pass(read: &HashMap<Oid, Vec<Child>>, old_root: Option<Oid>, new_root: O
         let (Some(old_entries), Some(new_entries)) = (old_entries, new_entries) else {
             continue;
         };
-        let mut previous: HashMap<&[u8], &Child> = old_entries
-            .iter()
-            .filter(|e| !e.is_commit)
-            .map(|e| (e.name.as_slice(), e))
-            .collect();
-        for entry in new_entries.iter().filter(|e| !e.is_commit) {
+        let mut previous: HashMap<&[u8], &Child> =
+            old_entries.iter().map(|e| (e.name.as_slice(), e)).collect();
+        for entry in new_entries {
             let was = previous.remove(entry.name.as_slice());
-            if was.is_some_and(|w| w.oid == entry.oid && w.is_tree == entry.is_tree) {
+            if was.is_some_and(|w| side(w) == side(entry)) {
                 continue;
             }
             let path = join(&prefix, &entry.name);
-            let old_oid = was.filter(|w| w.is_tree == entry.is_tree).map(|w| w.oid);
+            // A file and a submodule at one path are one change, as in
+            // git's `T` status; only a directory splits into paths.
+            let old = was.filter(|w| w.is_tree == entry.is_tree).map(side);
             if let Some(gone) = was.filter(|w| w.is_tree != entry.is_tree) {
-                removed(&mut out, &mut stack, path.clone(), gone);
+                removed(&mut out, &mut stack, selection, path.clone(), gone);
             }
-            if entry.is_tree {
-                stack.push((path.clone(), old_oid, Some(entry.oid)));
+            if entry.is_tree && selection.enters(&path) {
+                stack.push((path.clone(), old.map(|(oid, _)| oid), Some(entry.oid)));
             }
-            out.changes.push((path, entry.is_tree, old_oid, entry.oid));
+            if selection.holds(&path) {
+                out.changes.push((path, entry.is_tree, old, side(entry)));
+            }
         }
         let mut gone: Vec<&Child> = previous.into_values().collect();
         gone.sort_by(|a, b| a.name.cmp(&b.name));
         for entry in gone {
-            removed(&mut out, &mut stack, join(&prefix, &entry.name), entry);
+            removed(
+                &mut out,
+                &mut stack,
+                selection,
+                join(&prefix, &entry.name),
+                entry,
+            );
         }
     }
     let mut named = HashSet::new();
@@ -622,30 +984,54 @@ fn diff_pass(read: &HashMap<Oid, Vec<Child>>, old_root: Option<Oid>, new_root: O
     out
 }
 
-/// Record a removed path, and queue a removed tree so its paths are named.
+/// An entry's id and canonical mode, which is what a diff compares.
+type Side = (Oid, u32);
+
+/// The [`Side`] of `entry`.
+fn side(entry: &Child) -> Side {
+    (entry.oid, EntryMode(entry.mode).canonical().0)
+}
+
+/// Record a removed path `selection` holds, and queue a removed tree that
+/// holds one so its paths are named.
 fn removed(
     out: &mut TreeDiff,
     stack: &mut Vec<(Vec<u8>, Option<Oid>, Option<Oid>)>,
+    selection: &Selection,
     path: Vec<u8>,
     entry: &Child,
 ) {
-    if entry.is_tree {
+    if entry.is_tree && selection.enters(&path) {
         stack.push((path.clone(), Some(entry.oid), None));
     }
-    out.removals.push((path, entry.is_tree, entry.oid));
+    if selection.holds(&path) {
+        out.removals.push((path, entry.is_tree, side(entry)));
+    }
 }
 
-/// The files of a diff, sorted, then cut at the change limit.
-fn changed_files(diff: TreeDiff) -> CommitDiff {
-    let complete = diff.unreadable.is_empty();
+/// The files of a diff, in no order.
+fn changed_files(snap: &Snapshot, diff: TreeDiff) -> Vec<FileChange> {
+    let entry = |(oid, mode): Side| {
+        let kind = EntryMode(mode).kind().unwrap_or(Kind::Commit);
+        ChangedEntry {
+            oid,
+            kind,
+            mode,
+            size: (kind == Kind::Blob)
+                .then(|| snap.lookup_kind(&oid, Kind::Blob).map(|d| snap.size(d)))
+                .flatten(),
+        }
+    };
     let added = diff
         .changes
         .into_iter()
         .filter(|(_, is_tree, _, _)| !is_tree)
         .map(|(path, _, old, new)| FileChange {
             path,
-            old,
-            new: Some(new),
+            old: old.map(entry),
+            new: Some(entry(new)),
+            old_path: None,
+            similarity_percent: 0,
         });
     let gone = diff
         .removals
@@ -653,15 +1039,12 @@ fn changed_files(diff: TreeDiff) -> CommitDiff {
         .filter(|(_, is_tree, _)| !is_tree)
         .map(|(path, _, old)| FileChange {
             path,
-            old: Some(old),
+            old: Some(entry(old)),
             new: None,
+            old_path: None,
+            similarity_percent: 0,
         });
-    let mut changes: Vec<FileChange> = added.chain(gone).collect();
-    // The API sends paths as strings, and sorted them as strings.
-    changes.sort_by_cached_key(|c| String::from_utf8_lossy(&c.path).into_owned());
-    let truncated = changes.len() > DIFF_CHANGE_LIMIT || !complete;
-    changes.truncate(DIFF_CHANGE_LIMIT);
-    CommitDiff { changes, truncated }
+    added.chain(gone).collect()
 }
 
 /// `name` under `prefix`.
@@ -783,4 +1166,155 @@ pub async fn pack_for_push(
         snap: snap.clone(),
         plan,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::revision::tests::{fixture, git, snapshot_of};
+    use super::*;
+
+    /// A path's history is `git log --first-parent -- <path>`, whole and a
+    /// page at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paths_history_is_what_git_log_lists() {
+        let work = tempfile::tempdir().unwrap();
+        fixture(work.path());
+        let (_store, snap) = snapshot_of(work.path()).await;
+        let main = git(work.path(), &["rev-parse", "main"]).unwrap();
+        let main = Oid::from_hex_exact(main.trim().as_bytes()).unwrap();
+        for (path, limit) in [
+            "a.txt",
+            "dir",
+            "dir/one.txt",
+            "dir/two.txt",
+            "side.txt",
+            "side.txt/inner",
+            "nowhere",
+            "a.txt/x",
+        ]
+        .into_iter()
+        .flat_map(|path| [0, 1, 2].map(|limit| (path, limit)))
+        {
+            let want = git(
+                work.path(),
+                &["log", "--first-parent", "--format=%H", "main", "--", path],
+            )
+            .unwrap();
+            let got = walk(&snap, main, limit, path).await;
+            assert_eq!(
+                got,
+                want.lines().collect::<Vec<_>>(),
+                "{path}, pages of {limit}"
+            );
+        }
+        for bad in ["/a.txt", "dir/", "dir//one.txt", "./dir", ".."] {
+            let error = list_commits(&snap, main, 0, bad.as_bytes()).await;
+            assert!(matches!(error, Err(Error::Invalid(_))), "{bad}: {error:?}");
+        }
+    }
+
+    /// A diff of some paths is `git diff-tree -- <path>...`, between every
+    /// two commits of the fixture, across adds, deletes, edits and a file
+    /// that becomes a directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_diff_of_some_paths_is_what_git_diff_tree_lists() {
+        let work = tempfile::tempdir().unwrap();
+        fixture(work.path());
+        let (_store, snap) = snapshot_of(work.path()).await;
+        let commits = git(work.path(), &["rev-list", "main"]).unwrap();
+        let commits: Vec<&str> = commits.lines().collect();
+        let selections: [&[&str]; 10] = [
+            &["a.txt"],
+            &["dir"],
+            &["dir/two.txt"],
+            &["side.txt"],
+            &["side.txt/inner"],
+            &["a.txt/x", "nowhere"],
+            &["dir", "dir/one.txt"],
+            &["a.txt", "side.txt/inner"],
+            &["di"],
+            &[""],
+        ];
+        for (commit, base, paths) in commits.iter().flat_map(|c| {
+            commits
+                .iter()
+                .flat_map(move |b| selections.map(move |paths| (*c, *b, paths)))
+        }) {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "diff-tree",
+                "-r",
+                "--no-renames",
+                "--name-only",
+                base,
+                commit,
+            ];
+            // Git refuses an empty pathspec; here it is the root.
+            args.push("--");
+            args.extend(paths.iter().filter(|p| !p.is_empty()));
+            let want = git(work.path(), &args).unwrap();
+            let oid = |hex: &str| Oid::from_hex_exact(hex.as_bytes()).unwrap();
+            let selection = Selection::new(paths.iter().map(|p| p.as_bytes().to_vec())).unwrap();
+            let got = diff_commit(&snap, oid(commit), Some(oid(base)), selection, None)
+                .await
+                .unwrap();
+            let got: Vec<String> = got
+                .changes
+                .iter()
+                .map(|c| String::from_utf8(c.path.clone()).unwrap())
+                .collect();
+            assert_eq!(
+                got,
+                want.lines().collect::<Vec<_>>(),
+                "{base}..{commit} -- {paths:?}"
+            );
+        }
+        for bad in ["/a.txt", "dir/", "dir//one.txt", "./dir", ".."] {
+            let error = Selection::new([bad.as_bytes().to_vec()]);
+            assert!(matches!(error, Err(Error::Invalid(_))), "{bad}: {error:?}");
+        }
+    }
+
+    /// A diff of some paths does not need the directories that hold none of
+    /// them, and a diff of every path does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_diff_of_some_paths_reads_only_the_trees_on_their_way() {
+        let work = tempfile::tempdir().unwrap();
+        fixture(work.path());
+        let (_store, snap) = snapshot_of(work.path()).await;
+        let root = |rev: &str| {
+            let hex = git(work.path(), &["rev-parse", &format!("{rev}^{{tree}}")]).unwrap();
+            Oid::from_hex_exact(hex.trim().as_bytes()).unwrap()
+        };
+        // `dir/two.txt` and `side.txt` changed, so both directories differ.
+        let (old, new) = (root("main~3"), root("main"));
+        let mut read = HashMap::new();
+        read_trees(&snap, &[old, new], &mut read).await.unwrap();
+        let only =
+            |paths: &[&str]| Selection::new(paths.iter().map(|p| p.as_bytes().to_vec())).unwrap();
+
+        let diff = diff_pass(&read, Some(old), new, &only(&["a.txt"]));
+        assert!(diff.unreadable.is_empty(), "{:?}", diff.unreadable);
+        assert_eq!(diff.changes.len(), 1);
+
+        let diff = diff_pass(&read, Some(old), new, &only(&["dir/two.txt"]));
+        assert_eq!(diff.unreadable.len(), 2, "both sides of dir, not side.txt");
+
+        let diff = diff_pass(&read, Some(old), new, &Selection::default());
+        assert_eq!(diff.unreadable.len(), 3, "both sides of dir, and side.txt");
+    }
+
+    /// Every commit of `path`'s history from `tip`, following each page's
+    /// next start.
+    async fn walk(snap: &Arc<Snapshot>, tip: Oid, limit: u32, path: &str) -> Vec<String> {
+        let (mut got, mut tip) = (Vec::new(), Some(tip));
+        while let Some(start) = tip {
+            let page = list_commits(snap, start, limit, path.as_bytes())
+                .await
+                .unwrap();
+            got.extend(page.commits.iter().map(|c| c.id.to_hex()));
+            tip = page.next;
+        }
+        got
+    }
 }

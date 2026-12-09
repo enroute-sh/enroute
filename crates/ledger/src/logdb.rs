@@ -111,6 +111,26 @@ pub(crate) fn is_log(region: u64) -> bool {
     region % 2 == 1
 }
 
+/// Drop again, in `batch`, the entries of log `log` the store holds at or
+/// before `start`, the log's start. raft-engine can bring back entries a
+/// Compact dropped once the file holding the Compact is purged, and the
+/// next append after `start` would then panic. See
+/// <https://github.com/tikv/raft-engine/issues/418>.
+pub(crate) fn drop_before_start(db: &LogDb, log: u64, start: u64, batch: &mut LogBatch) {
+    let Some(first) = db.first_index(log).filter(|&f| f <= start) else {
+        return;
+    };
+    let last = db.last_index(log).unwrap_or(first).min(start);
+    tracing::info!(
+        log,
+        first,
+        start,
+        dropped = last + 1 - first,
+        "dropping log entries the log store kept before the log's start"
+    );
+    batch.add_command(log, raft_engine::Command::Compact { index: start + 1 });
+}
+
 /// The region holding the store's identity (even).
 const IDENTITY: u64 = 2;
 const STORE_ID_KEY: &[u8] = b"store_id";
@@ -139,6 +159,10 @@ pub(crate) fn store_id(db: &LogDb) -> Result<u64> {
 }
 
 /// Open (and recover) the store in `dir`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs once at open, before any timer matters"
+)]
 pub(crate) fn open(dir: &Path) -> Result<LogDb> {
     enroute_shared::durable::create_dir_all(dir)?;
     let cfg = Config {

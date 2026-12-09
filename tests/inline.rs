@@ -29,8 +29,9 @@ fn pending_layers(server: &Server, repo: &str) -> usize {
 ///
 /// Every node serves it, through the loss of the sequencer and the maintainer;
 /// another node flushes it once the store is back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn inline_layers_replicate_through_the_log() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let outage = common::Outage::wrap(&mut Config::local(
@@ -259,8 +260,9 @@ async fn a_ledger_without_inline_layers_refuses_them() {
     assert_eq!(pending_layers(&server, "small"), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn merge_before_upload_batches_puts() {
+    let _clock = common::fast_forward(10);
     let mut outage = None;
     let server = Server::start_with(|c| {
         outage = Some(common::Outage::wrap(c));

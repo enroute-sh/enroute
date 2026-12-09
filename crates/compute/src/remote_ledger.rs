@@ -10,10 +10,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
+use tokio::time::Instant;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 use tracing::Instrument as _;
@@ -437,7 +438,7 @@ macro_rules! forward {
     ($self:ident, $req:ident, $method:ident, $call:literal, $route:ident) => {{
         let r = $req.into_inner();
         let span = tracing::info_span!("enroute::ledger::call", rpc.method = $call, repo = %r.repo);
-        let t0 = std::time::Instant::now();
+        let t0 = tokio::time::Instant::now();
         let res = $self
             .$route(&r.repo.clone(), |node| {
                 let r = r.clone();

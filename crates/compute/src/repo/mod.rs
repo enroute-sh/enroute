@@ -16,12 +16,13 @@ use std::collections::BTreeMap;
 
 use foldhash::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::meta::RepoState;
 use crate::storage::{Layer, Storage};

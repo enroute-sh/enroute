@@ -20,6 +20,7 @@ recipe that is not the one the user wants says so on its first screen.
 | [deploy-keys.md](recipes/deploy-keys.md) | A credential scoped to one repository, and bot actors | `authorize` |
 | [ci-on-push.md](recipes/ci-on-push.md) | Build what landed, and read what changed | `post_receive`, `DiffCommit`, `ListRefs` |
 | [mirroring.md](recipes/mirroring.md) | Sync refs to GitHub or another host as they land | `post_receive`, `ListRefs`, `PushToRemote` |
+| [importing.md](recipes/importing.md) | Fetch another host's refs under names the application chooses | `ListRemoteRefs`, `ListRefs`, `FetchFromRemote` |
 | [browsing.md](recipes/browsing.md) | A UI over a repository, with no clone | `ListRefs`, `ListCommits`, `ListTree`, `GetObject` |
 | [rendering.md](recipes/rendering.md) | Draw the diff and the file tree, with `@pierre/diffs` and `@pierre/trees` | `DiffCommit`, `ListTree`, `GetObject` |
 

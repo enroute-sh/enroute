@@ -15,10 +15,11 @@ is bytes. `MiB` and `GiB` are powers of 1024, and `MB` and `GB` are powers of
 | --- | --- | --- |
 | `bucket.uri` | — | Permanent object store. A `file://` bucket takes no query |
 | `bucket.credentials` | none | Store access key and secret |
-| `git.allow_private_remotes` | `false` | Permit HTTP and private remote addresses for `PushToRemote` and `FetchFromRemote` |
+| `git.allow_private_remotes` | `false` | Permit HTTP and private remote addresses for `PushToRemote`, `FetchFromRemote`, and `ListRemoteRefs`. Does not apply to a call that sets `Remote.address_overrides`; see [Override address resolution](push-to-a-remote.md#override-address-resolution) |
 | `git.create_on_push` | `true` | A push to a repository that does not exist creates it. `false` means only `CreateRepository` creates repositories |
 | `git.default_object_format` | `"sha1"` | `"sha1"` or `"sha256"`: the object format of a repository a push creates, and of one `CreateRepository` creates without `object_format`. `"sha256"` needs `ledger.allow_sha256` |
 | `git.max_object_size` | `"100 MiB"` | A push or API commit with a larger object fails, and so does a delta that builds one. A push gets the reason in its report |
+| `git.max_pack_size` | none | A push or `FetchFromRemote` whose pack is larger fails: a push gets the reason in its report, and `FetchFromRemote` fails with `ABORTED`. A gzipped push body counts as inflated. If unset, packs of any size are taken |
 | `hooks.enabled` | `[]` | Hooks Enroute calls: any of `authorize`, `visible_refs`, `pre_receive`, `post_receive` |
 | `hooks.endpoint_url` | none | URL your application answers hooks on. Required when `enabled` is not empty |
 | `hooks.pre_receive_mode` | `"commands"` | `"commands"` or `"objects"`. `"objects"` makes the pushed objects readable through the API during `pre_receive`, at the cost of a second log entry per push. Ignored unless `pre_receive` is enabled. See [Read the pushed objects](hooks.md#read-the-pushed-objects) |

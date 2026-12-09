@@ -14,12 +14,13 @@ Enroute answers the questions directly, so a page is a handful of reads. The
 trap is that the reads are *not* the Git commands they resemble, and the
 differences give no error.
 
-`listTree` has no path filter. It walks the whole tree, breadth first, so a UI
-that shows one directory and asks for the root gets everything under it. It
-is also a stream, as `listCommits`, `getObject`, and `diffCommit` are, so what
-arrives is pages and not an answer. Both it and `diffCommit` stop at a server
-limit and say so in `truncated`, a flag that costs nothing to ignore. A
-listing that ignores it renders as an ordinary directory with some files
+`listTree` walks the whole tree, in git's order, unless it is given a `path`
+and a `depth`, so a UI that shows one directory and asks for the root with
+neither gets everything under it. It is also a stream, as `listCommits`, `getObject`, and `diffCommit` are, so what
+arrives is batches and not an answer. Both it and `diffCommit` stop at a server
+limit and say so in `truncated`, a flag that costs nothing to ignore;
+`listTree` also hands back a `nextPageToken` for the rest. A listing that
+ignores them renders as an ordinary directory with some files
 missing, and nobody reading that page can tell. And `nextPageToken` is empty
 when the walk reached a commit with no parent, so an empty token means the
 history ended, never that there is more to ask for. It is a token, not an id:
@@ -102,8 +103,9 @@ this walk answer wrongly, with no warning.
 costs the listing that contains it, then `getObject` on the id that listing
 gave you.
 
-**There is no rename detection.** Git stores none, so a rename reads as a
-delete and an add until somebody decides how similar is similar enough.
+**Renames are paired only on request.** Git stores none, so a rename reads as
+a delete and an add unless `diffCommit` sets `renames`, which pairs them as
+`git diff -M` does. Check `renamesIncomplete` before you call a delete final.
 
 **There is no search and no blame.** Neither is a question the contract
 answers, and both want an index the application builds for itself out of

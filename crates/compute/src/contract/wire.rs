@@ -14,39 +14,56 @@ use tonic::Status;
 
 use enroute_api::common::v1alpha1::{ObjectId as WireObjectId, RepoKey as WireRepoKey};
 
-use crate::git::oid::Oid;
+use crate::git::oid::{ObjectFormat, Oid};
 
 use super::repo_key::RepoKey;
 
 /// Object ids cross the contract as hex: 40 digits in a SHA-1 repository,
-/// 64 in a SHA-256 one. An id of the other format names nothing there, and
-/// the ledger refuses it as a ref's value.
+/// 64 in a SHA-256 one, the repository's `format`.
 ///
 /// A malformed id is the caller's own string, not a repository fault, so it
-/// comes back as `InvalidArgument`.
-pub(crate) fn parse_oid(id: &WireObjectId) -> Result<Oid, Status> {
-    parse_hex(&id.hex, "an object id")
+/// comes back as `InvalidArgument`. So does an id of the other format: it
+/// could name nothing there, and in a batch or a compare it would pass for
+/// an absent object.
+pub(crate) fn parse_oid(id: &WireObjectId, format: ObjectFormat) -> Result<Oid, Status> {
+    parse_hex(&id.hex, "an object id", format)
 }
 
 /// An object id spelled as a bare string, which the page token is.
-pub(crate) fn parse_hex(hex: &str, what: &str) -> Result<Oid, Status> {
+pub(crate) fn parse_hex(hex: &str, what: &str, format: ObjectFormat) -> Result<Oid, Status> {
     // Exact, because `Oid::from_hex` forgives surrounding whitespace.
-    Oid::from_hex_exact(hex.as_bytes())
-        .ok_or_else(|| Status::invalid_argument(format!("not {what}: {hex}")))
+    let oid = Oid::from_hex_exact(hex.as_bytes())
+        .ok_or_else(|| Status::invalid_argument(format!("not {what}: {hex}")))?;
+    if oid.format() != format {
+        return Err(Status::invalid_argument(format!(
+            "not {what} of a {format} repository: {hex}"
+        )));
+    }
+    Ok(oid)
 }
 
 /// An object id the call cannot proceed without.
 ///
 /// Unset is the caller's own omission, so it reads as `InvalidArgument`
 /// beside a malformed one rather than as a repository fault.
-pub(crate) fn require_oid(id: Option<&WireObjectId>, field: &str) -> Result<Oid, Status> {
+pub(crate) fn require_oid(
+    id: Option<&WireObjectId>,
+    field: &str,
+    format: ObjectFormat,
+) -> Result<Oid, Status> {
     let id = id.ok_or_else(|| Status::invalid_argument(format!("{field} is required")))?;
-    parse_oid(id)
+    parse_oid(id, format)
 }
 
 /// An object id whose absence means "no object", as does git's all-zero id.
-pub(crate) fn optional_oid(id: Option<&WireObjectId>) -> Result<Option<Oid>, Status> {
-    Ok(id.map(parse_oid).transpose()?.filter(|oid| !oid.is_zero()))
+pub(crate) fn optional_oid(
+    id: Option<&WireObjectId>,
+    format: ObjectFormat,
+) -> Result<Option<Oid>, Status> {
+    Ok(id
+        .map(|id| parse_oid(id, format))
+        .transpose()?
+        .filter(|oid| !oid.is_zero()))
 }
 
 /// An object id on its way out.
@@ -99,7 +116,6 @@ pub(crate) fn wire_system_time(at: Option<SystemTime>) -> Option<prost_types::Ti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::oid::ObjectFormat;
 
     fn wire(hex: &str) -> WireObjectId {
         WireObjectId { hex: hex.into() }
@@ -107,32 +123,41 @@ mod tests {
 
     #[test]
     fn an_id_is_forty_or_sixty_four_hex_digits_and_nothing_else() {
+        let (sha1, sha256) = (ObjectFormat::Sha1, ObjectFormat::Sha256);
         let hex = "9f2c1b7e4a8d3c5f6b0e2a1d4c7f8b3e5a6d9c0f";
-        assert_eq!(parse_oid(&wire(hex)).unwrap().to_hex(), hex);
-        assert_eq!(parse_oid(&wire(&hex.to_uppercase())).unwrap().to_hex(), hex);
-        let long = "a".repeat(64);
+        assert_eq!(parse_oid(&wire(hex), sha1).unwrap().to_hex(), hex);
         assert_eq!(
-            parse_oid(&wire(&long)).unwrap().format(),
-            ObjectFormat::Sha256
+            parse_oid(&wire(&hex.to_uppercase()), sha1)
+                .unwrap()
+                .to_hex(),
+            hex
         );
-        for bad in [
-            "",
-            " 9f2c1b7e4a8d3c5f6b0e2a1d4c7f8b3e5a6d9c0",
-            &"a".repeat(63),
-            &"a".repeat(41),
-            "zz",
+        let long = "a".repeat(64);
+        assert_eq!(parse_oid(&wire(&long), sha256).unwrap().format(), sha256);
+        for (bad, format) in [
+            ("", sha1),
+            (" 9f2c1b7e4a8d3c5f6b0e2a1d4c7f8b3e5a6d9c0", sha1),
+            (&"a".repeat(63), sha256),
+            (&"a".repeat(41), sha1),
+            ("zz", sha1),
+            // The other format's length: well formed, but not this repository's.
+            (&long, sha1),
+            (hex, sha256),
         ] {
-            let refused = parse_oid(&wire(bad)).unwrap_err();
+            let refused = parse_oid(&wire(bad), format).unwrap_err();
             assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{bad:?}");
         }
     }
 
     #[test]
     fn the_zero_id_and_an_unset_one_both_mean_no_object() {
-        assert_eq!(optional_oid(None).unwrap(), None);
-        assert_eq!(optional_oid(Some(&wire(&"0".repeat(40)))).unwrap(), None);
+        assert_eq!(optional_oid(None, ObjectFormat::Sha1).unwrap(), None);
+        assert_eq!(
+            optional_oid(Some(&wire(&"0".repeat(40))), ObjectFormat::Sha1).unwrap(),
+            None
+        );
         assert!(
-            optional_oid(Some(&wire(&"1".repeat(40))))
+            optional_oid(Some(&wire(&"1".repeat(40))), ObjectFormat::Sha1)
                 .unwrap()
                 .is_some()
         );

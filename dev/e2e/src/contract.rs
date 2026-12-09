@@ -21,12 +21,13 @@ use enroute_api::api::v1alpha1::repository_service_client::RepositoryServiceClie
 use enroute_api::api::v1alpha1::sync_service_client::SyncServiceClient;
 use enroute_api::api::v1alpha1::{
     Commit, CreateCommitRequest, CreateCommitResponse, CreateRepositoryRequest,
-    DeleteRepositoryRequest, DiffCommitRequest, FetchFromRemoteRequest, FileChange,
-    FindMergeBasesRequest, FindMergeBasesResponse, GetObjectRequest, GetRepositoryRequest,
-    IsAncestorRequest, ListCommitsRequest, ListRefsRequest, ListRefsResponse,
-    ListRepositoriesRequest, ListTreeRequest, ObjectFormat, ObjectKind, PushToRemoteRequest,
-    RefFetchOutcome, RefPushOutcome, RefSpec, RefUpdate, Remote, Repository, TreeEntry,
-    UpdateRefsRequest, get_object_response,
+    DeleteRepositoryRequest, DiffCommitRequest, DiffCommitResponse, FetchFromRemoteRequest,
+    FetchRef, FileChange, FindMergeBasesRequest, FindMergeBasesResponse, GetObjectRequest,
+    GetRepositoryRequest, IsAncestorRequest, ListCommitsRequest, ListRefsRequest, ListRefsResponse,
+    ListRemoteRefsRequest, ListRemoteRefsResponse, ListRepositoriesRequest, ListTreeRequest,
+    ObjectFormat, ObjectKind, PushToRemoteRequest, RefFetchOutcome, RefPushOutcome, RefSpec,
+    RefUpdate, Remote, Repository, Revision, SetDefaultBranchRequest, StatObject,
+    StatObjectsRequest, TreeEntry, UpdateRefsRequest, get_object_response,
 };
 use enroute_api::common::v1alpha1::{ObjectId, RepoKey};
 
@@ -50,6 +51,12 @@ pub(crate) fn hexes(ids: &[ObjectId]) -> Vec<&str> {
 pub(crate) fn oid(hex: impl Into<String>) -> Option<ObjectId> {
     let hex = hex.into();
     (!hex.is_empty()).then_some(ObjectId { hex })
+}
+
+/// A revision as the contract carries it, or unset when empty, as [`oid`].
+pub(crate) fn rev(spec: impl Into<String>) -> Option<Revision> {
+    let spec = spec.into();
+    (!spec.is_empty()).then_some(Revision { spec })
 }
 
 /// A repository key as the contract carries it.
@@ -78,6 +85,11 @@ impl Client {
     pub(crate) fn holding(mut self, held: impl std::any::Any + Send + Sync) -> Self {
         self.held = Some(Box::new(held));
         self
+    }
+
+    /// The object service, for a test that builds its own request.
+    pub(crate) fn objects(&self) -> ObjectServiceClient<Channel> {
+        self.objects.clone()
     }
 
     /// Connect to Enroute at `endpoint`.
@@ -121,6 +133,7 @@ impl Client {
                 remote: Some(Remote {
                     url: url.to_string(),
                     credentials: None,
+                    address_overrides: Vec::new(),
                 }),
                 refs,
                 atomic: false,
@@ -150,13 +163,90 @@ impl Client {
                 remote: Some(Remote {
                     url: url.to_string(),
                     credentials: None,
+                    address_overrides: Vec::new(),
                 }),
                 prefixes: prefixes.iter().map(|&prefix| prefix.to_owned()).collect(),
+                ..FetchFromRemoteRequest::default()
             })
             .await
             .context("calling fetch_from_remote")?
             .into_inner()
             .outcomes)
+    }
+
+    /// `FetchFromRemote` of `refs`: each a ref here, the object to set it to
+    /// (empty deletes), and what it is expected to hold (empty: absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails.
+    pub(crate) async fn fetch_refs(
+        &self,
+        repo: &str,
+        url: &str,
+        refs: &[(&str, &str, &str)],
+    ) -> Result<Vec<RefFetchOutcome>> {
+        self.fetch_with(FetchFromRemoteRequest {
+            repo: Some(repo_key(repo)),
+            remote: Some(Remote {
+                url: url.to_string(),
+                credentials: None,
+                address_overrides: Vec::new(),
+            }),
+            refs: refs
+                .iter()
+                .map(|&(refname, object, expected)| FetchRef {
+                    refname: refname.to_owned(),
+                    object_id: oid(object),
+                    expected_object_id: oid(expected),
+                })
+                .collect(),
+            ..FetchFromRemoteRequest::default()
+        })
+        .await
+    }
+
+    /// `FetchFromRemote` of `request` as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails.
+    pub(crate) async fn fetch_with(
+        &self,
+        request: FetchFromRemoteRequest,
+    ) -> Result<Vec<RefFetchOutcome>> {
+        Ok(self
+            .sync
+            .clone()
+            .fetch_from_remote(request)
+            .await?
+            .into_inner()
+            .outcomes)
+    }
+
+    /// `ListRemoteRefs` of `url` under `prefixes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails.
+    pub(crate) async fn list_remote_refs(
+        &self,
+        url: &str,
+        prefixes: &[&str],
+    ) -> Result<ListRemoteRefsResponse> {
+        Ok(self
+            .sync
+            .clone()
+            .list_remote_refs(ListRemoteRefsRequest {
+                remote: Some(Remote {
+                    url: url.to_string(),
+                    credentials: None,
+                    address_overrides: Vec::new(),
+                }),
+                prefixes: prefixes.iter().map(|&prefix| prefix.to_owned()).collect(),
+            })
+            .await?
+            .into_inner())
     }
 
     /// Create a repository under a key no other test will pick.
@@ -172,6 +262,28 @@ impl Client {
     pub(crate) async fn create_repository(&self, default_branch: &str) -> Result<Repository> {
         let key = format!("e2e-{}", uuid::Uuid::new_v4());
         self.create_repository_as(&key, default_branch).await
+    }
+
+    /// Point `repo`'s `HEAD` at `default_branch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails or answers with no repository.
+    pub(crate) async fn set_default_branch(
+        &self,
+        repo: &str,
+        default_branch: &str,
+    ) -> Result<Repository> {
+        self.repositories
+            .clone()
+            .set_default_branch(SetDefaultBranchRequest {
+                repo: Some(repo_key(repo)),
+                default_branch: default_branch.to_string(),
+            })
+            .await?
+            .into_inner()
+            .repository
+            .context("set_default_branch answered with no repository")
     }
 
     /// Creates one under the key the test chose.
@@ -370,6 +482,7 @@ impl Client {
                 repo: Some(repo_key(repo)),
                 commit_id_a: oid(a),
                 commit_id_b: oid(b),
+                ..FindMergeBasesRequest::default()
             })
             .await
             .context("calling find_merge_bases")?
@@ -443,6 +556,7 @@ impl Client {
                 commit_id: oid(start),
                 limit,
                 page_token: page_token.to_string(),
+                ..ListCommitsRequest::default()
             })
             .await
             .context("calling list_commits")?
@@ -467,23 +581,39 @@ impl Client {
         object_id: &str,
         base: &str,
     ) -> Result<Vec<FileChange>> {
-        let mut stream = self
-            .objects
-            .clone()
-            .diff_commit(DiffCommitRequest {
+        let diff = self
+            .diff(DiffCommitRequest {
                 repo: Some(repo_key(repo)),
                 commit_id: oid(object_id),
                 base_commit_id: oid(base),
+                ..DiffCommitRequest::default()
             })
+            .await?;
+        Ok(diff.changes)
+    }
+
+    /// The diff `request` asks for, its batches and their flags folded into
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails.
+    pub(crate) async fn diff(&self, request: DiffCommitRequest) -> Result<DiffCommitResponse> {
+        let mut stream = self
+            .objects
+            .clone()
+            .diff_commit(request)
             .await
             .context("calling diff_commit")?
             .into_inner();
 
-        let mut changes = Vec::new();
+        let mut whole = DiffCommitResponse::default();
         while let Some(batch) = stream.message().await? {
-            changes.extend(batch.changes);
+            whole.changes.extend(batch.changes);
+            whole.truncated |= batch.truncated;
+            whole.renames_incomplete |= batch.renames_incomplete;
         }
-        Ok(changes)
+        Ok(whole)
     }
 
     /// Every path under a commit or a tree, and whether the walk was cut short.
@@ -499,12 +629,33 @@ impl Client {
         repo: &str,
         object_id: &str,
     ) -> Result<(Vec<TreeEntry>, bool)> {
+        self.list_tree_scoped(repo, object_id, "", 0, false).await
+    }
+
+    /// `ListTree` of the directory at `path`, `depth` levels of it (zero is
+    /// all), with submodules when asked, folded as [`Self::list_tree`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails.
+    pub(crate) async fn list_tree_scoped(
+        &self,
+        repo: &str,
+        object_id: &str,
+        path: &str,
+        depth: u32,
+        submodules: bool,
+    ) -> Result<(Vec<TreeEntry>, bool)> {
         let mut stream = self
             .objects
             .clone()
             .list_tree(ListTreeRequest {
                 repo: Some(repo_key(repo)),
                 object_id: oid(object_id),
+                path: path.to_string(),
+                depth,
+                submodules,
+                ..ListTreeRequest::default()
             })
             .await
             .context("calling list_tree")?
@@ -517,6 +668,98 @@ impl Client {
             truncated |= batch.truncated;
         }
         Ok((entries, truncated))
+    }
+
+    /// One `ListTree` page: its entries, its batch count, and the next token.
+    ///
+    /// The page is of the directory at `path`, `depth` levels of it, at most
+    /// `limit` entries, from `page_token`. The token is empty on the last page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails, or `truncated` disagrees with the
+    /// token.
+    pub(crate) async fn list_tree_page(
+        &self,
+        repo: &str,
+        object_id: &str,
+        (path, depth): (&str, u32),
+        limit: u32,
+        page_token: &str,
+    ) -> Result<(Vec<TreeEntry>, usize, String)> {
+        let mut stream = self
+            .objects
+            .clone()
+            .list_tree(ListTreeRequest {
+                repo: Some(repo_key(repo)),
+                object_id: oid(object_id),
+                path: path.to_string(),
+                depth,
+                limit,
+                page_token: page_token.to_string(),
+                ..ListTreeRequest::default()
+            })
+            .await
+            .context("calling list_tree")?
+            .into_inner();
+
+        let (mut entries, mut batches, mut next) = (Vec::new(), 0, String::new());
+        while let Some(batch) = stream.message().await? {
+            entries.extend(batch.entries);
+            batches += 1;
+            anyhow::ensure!(
+                batch.truncated != batch.next_page_token.is_empty(),
+                "truncated is set without a next page token, or the other way round"
+            );
+            next = batch.next_page_token;
+        }
+        Ok((entries, batches, next))
+    }
+
+    /// Every page of a listing, `limit` entries at most each, following
+    /// [`Self::list_tree_page`]'s tokens: the paths of each page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a call fails.
+    pub(crate) async fn list_tree_pages(
+        &self,
+        repo: &str,
+        object_id: &str,
+        scope: (&str, u32),
+        limit: u32,
+    ) -> Result<Vec<Vec<String>>> {
+        let (mut pages, mut token) = (Vec::new(), String::new());
+        loop {
+            let (entries, _, next) = self
+                .list_tree_page(repo, object_id, scope, limit, &token)
+                .await?;
+            pages.push(entries.into_iter().map(|e| e.path).collect());
+            if next.is_empty() {
+                return Ok(pages);
+            }
+            token = next;
+        }
+    }
+
+    pub(crate) async fn stat_objects(
+        &self,
+        repo: &str,
+        object_ids: &[&str],
+    ) -> Result<Vec<StatObject>> {
+        Ok(self
+            .objects
+            .clone()
+            .stat_objects(StatObjectsRequest {
+                repo: Some(repo_key(repo)),
+                object_ids: object_ids
+                    .iter()
+                    .map(|hex| ObjectId { hex: (*hex).into() })
+                    .collect(),
+            })
+            .await?
+            .into_inner()
+            .objects)
     }
 
     /// One object's kind and size, and a handle on its bytes.
@@ -535,6 +778,7 @@ impl Client {
             .get_object(GetObjectRequest {
                 repo: Some(repo_key(repo)),
                 object_id: oid(object_id),
+                ..GetObjectRequest::default()
             })
             .await?
             .into_inner();

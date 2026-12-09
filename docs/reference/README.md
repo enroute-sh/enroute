@@ -13,6 +13,6 @@ configuration rules while implementing or debugging an integration.
 | [Protocol Buffers](proto.md) | Proto sources, packages, reflection, and stability |
 | [Verify hook signatures](verify-the-signature.md) | Ed25519 HTTP Message Signature verification |
 | [Push to a remote](push-to-a-remote.md) | `PushToRemote` behavior and URL restrictions |
-| [Fetch from a remote](fetch-from-a-remote.md) | `FetchFromRemote` behavior and failures |
+| [Fetch from a remote](fetch-from-a-remote.md) | `ListRemoteRefs` and `FetchFromRemote` behavior and failures |
 | [Configuration keys](configuration-keys.md) | Configuration schema and command-line flags |
 | [Limitations](limitations.md) | Current constraints |

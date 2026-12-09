@@ -292,8 +292,9 @@ impl Storage {
         body: S,
         gzip: bool,
         mem_limit: usize,
+        max_bytes: Option<u64>,
         tap: tokio::sync::mpsc::Sender<bytes::Bytes>,
-    ) -> Result<Scratch>
+    ) -> Result<Option<Scratch>>
     where
         S: futures::Stream<Item = std::result::Result<bytes::Bytes, E>> + Unpin,
         E: Into<anyhow::Error>,
@@ -304,7 +305,10 @@ impl Storage {
             &self.tmp_dir(),
             body,
             gzip,
-            mem_limit,
+            files::SpoolLimits {
+                memory: mem_limit,
+                max: max_bytes,
+            },
             tap,
         )
         .await
@@ -695,6 +699,10 @@ mod tests {
     /// Opening the storage empties its local directory: what an earlier
     /// process left there is gone once the background deletion ends.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the deletion runs on a plain thread"
+    )]
     fn opening_wipes_the_local_directory() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("layers/r/a.layer");

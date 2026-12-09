@@ -252,6 +252,15 @@ fn evaluate_commit(
     mut out: Outcome,
     commit: &Commit,
 ) -> Result<(Outcome, Option<Change>)> {
+    // An existing branch, so that `fix_head` leaves HEAD there. Naming the
+    // branch HEAD already names moves nothing, so it holds even when unborn.
+    if !commit.set_head.is_empty()
+        && state.head()? != commit.set_head
+        && state.get_ref(&commit.set_head)?.is_none()
+    {
+        out.refuse_invalid(format!("no branch {} to point HEAD at", commit.set_head));
+        return Ok((out, None));
+    }
     let Some(plan) = plan_layers(state, &c, commit, &mut out)? else {
         return Ok((out, None));
     };
@@ -295,7 +304,12 @@ fn evaluate_commit(
         c.last_push_ms = c.last_push_ms.max(commit.pushed_at_ms);
         change.last_push_ms = Some(c.last_push_ms);
     }
-    if !c.keep_head {
+    if !commit.set_head.is_empty() {
+        if state.head()? != commit.set_head {
+            state.set_head(&commit.set_head)?;
+            change.head = Some(commit.set_head.clone());
+        }
+    } else if !c.keep_head {
         change.head = fix_head(state)?;
     }
     out.ref_results = errors
@@ -1288,6 +1302,56 @@ mod tests {
         assert_eq!(m.head, "refs/heads/main");
         apply_followed(&mut m, 3, &set_ref("refs/heads/main", Some(a), None));
         assert_eq!(m.head, "refs/heads/dev");
+    }
+
+    /// A commit points HEAD at an existing branch with the change's `head`
+    /// alone, so a follower of any 0.4 release applies it. `keep_head` is
+    /// left as it was: here unset, so HEAD is repaired once its branch is
+    /// deleted.
+    #[test]
+    fn a_commit_points_head_at_a_branch() {
+        let mut m = Twin::new();
+        let a = Oid::sha1([1; 20]);
+        let point = |head: &str| {
+            Command::commit(
+                "r",
+                Commit {
+                    set_head: head.into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let unborn = m.head.clone();
+        let (out, change) = m.apply(1, &point(&unborn));
+        assert!(out.error.is_none(), "{out:?}");
+        assert!(change.is_none(), "the unborn branch HEAD names: no change");
+        let out = apply_followed(&mut m, 2, &point("refs/heads/dev"));
+        assert_eq!(
+            out.refused(),
+            Some(Refusal::Invalid),
+            "another unborn branch"
+        );
+
+        apply_followed(&mut m, 3, &set_ref("refs/heads/main", None, Some(a)));
+        apply_followed(&mut m, 4, &set_ref("refs/heads/dev", None, Some(a)));
+        let (out, change) = m.apply(5, &point("refs/heads/dev"));
+        assert!(out.error.is_none(), "{out:?}");
+        let change = change.unwrap();
+        assert_eq!(change.head.as_deref(), Some("refs/heads/dev"));
+        assert_eq!(m.head, "refs/heads/dev");
+        assert!(!m.keep_head);
+
+        let version = m.version;
+        let out = apply_followed(&mut m, 6, &point("refs/heads/dev"));
+        assert!(out.error.is_none(), "{out:?}");
+        assert_eq!(m.version, version, "HEAD already there: no change");
+
+        let out = apply_followed(&mut m, 7, &point("refs/heads/gone"));
+        assert_eq!(out.refused(), Some(Refusal::Invalid));
+        assert_eq!(m.head, "refs/heads/dev");
+
+        apply_followed(&mut m, 8, &set_ref("refs/heads/dev", Some(a), None));
+        assert_eq!(m.head, "refs/heads/main", "after its branch is deleted");
     }
 
     /// A commit of one ref update.

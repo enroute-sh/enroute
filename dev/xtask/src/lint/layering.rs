@@ -1,11 +1,14 @@
 //! Checks the one-way dependencies between the layers under `crates/`:
-//! `api`, `shared`, `ledger`, `compute` and `enroute`.
+//! `api`, `shared`, `shardlog`, `ledger`, `compute` and `enroute`.
 //!
 //! `api` is the wire contract and `shared` what the engine's roles share.
+//! `shardlog` is the replicated log protocol, which names no other layer so
+//! that it can be published on its own.
 //! `ledger` and `compute` are the two roles, and `enroute` (one crate,
 //! the root package) is the service built on all of them. `api` names only
-//! itself, `shared` names itself and `api`, `ledger` names `shared`, `compute`
-//! names `shared` and `api`, and `enroute` names all five. An `api` crate has
+//! itself, `shared` names itself and `api`, `shardlog` names only itself,
+//! `ledger` names `shared` and `shardlog`, `compute`
+//! names `shared` and `api`, and `enroute` names all six. An `api` crate has
 //! an end outside Rust, which a build here does not show: the gap surfaces
 //! when somebody generates a client in another language. Cargo accepts any
 //! acyclic graph, so nothing but this rule stops a crate reaching sideways or
@@ -271,15 +274,17 @@ fn reaches_too_far<'a>(
 enum Layer {
     Api,
     Shared,
+    Shardlog,
     Ledger,
     Compute,
     Enroute,
 }
 
 impl Layer {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Api,
         Self::Shared,
+        Self::Shardlog,
         Self::Ledger,
         Self::Compute,
         Self::Enroute,
@@ -289,6 +294,7 @@ impl Layer {
         match self {
             Self::Api => "api",
             Self::Shared => "shared",
+            Self::Shardlog => "shardlog",
             Self::Ledger => "ledger",
             Self::Compute => "compute",
             Self::Enroute => "enroute",
@@ -300,7 +306,8 @@ impl Layer {
         match self {
             Self::Api => &[Self::Api],
             Self::Shared => &[Self::Api, Self::Shared],
-            Self::Ledger => &[Self::Shared, Self::Ledger],
+            Self::Shardlog => &[Self::Shardlog],
+            Self::Ledger => &[Self::Shared, Self::Shardlog, Self::Ledger],
             Self::Compute => &[Self::Api, Self::Shared, Self::Compute],
             Self::Enroute => &Self::ALL,
         }
@@ -603,6 +610,26 @@ mod tests {
                 "{found:?}"
             );
         }
+    }
+
+    // The protocol is publishable only while it needs nothing of the engine.
+    #[test]
+    fn the_shard_log_may_not_name_the_engine() {
+        let found = violations(&[
+            ("crates/shared", "enroute-shared", ""),
+            (
+                "crates/shardlog",
+                "enroute-shardlog",
+                "enroute-shared = \"1\"",
+            ),
+            (
+                "crates/ledger",
+                "enroute-ledger",
+                "enroute-shared = \"1\"\nenroute-shardlog = \"1\"",
+            ),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("may name only `shardlog`"), "{found:?}");
     }
 
     // The node runs both roles, so the crate that assembles it names both.

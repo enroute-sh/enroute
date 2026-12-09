@@ -200,12 +200,34 @@ impl EntryMode {
         self.0 & Self::TYPE_BITS == Self::TREE.0
     }
 
+    /// A file the owner may run, as git checks it out: old trees hold modes
+    /// such as `100775`.
+    pub(crate) fn is_executable(self) -> bool {
+        self.0 & Self::TYPE_BITS == Self::FILE.0 & Self::TYPE_BITS && self.0 & 0o100 != 0
+    }
+
     pub(crate) fn is_symlink(self) -> bool {
         self.0 & Self::TYPE_BITS == Self::SYMLINK.0
     }
 
     pub(crate) fn is_gitlink(self) -> bool {
         self.0 & Self::TYPE_BITS == Self::GITLINK.0
+    }
+
+    /// The mode git compares and reports for this entry, so a `100664`
+    /// from an old tree equals the `100644` it checks out as.
+    pub(crate) fn canonical(self) -> EntryMode {
+        if self.is_tree() {
+            Self::TREE
+        } else if self.is_gitlink() {
+            Self::GITLINK
+        } else if self.is_symlink() {
+            Self::SYMLINK
+        } else if self.is_executable() {
+            Self::EXECUTABLE
+        } else {
+            Self::FILE
+        }
     }
 
     /// What an entry of this mode names in this repository; `None` for a

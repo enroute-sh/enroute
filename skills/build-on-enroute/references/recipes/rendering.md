@@ -68,6 +68,12 @@ word the tree colors its row with, so the two cannot disagree.
 **A missing side is `null`, never an empty string.** That is how the parser
 is told the file was added or deleted.
 
+**A submodule has no text.** A side whose `oldKind` or `newKind` is
+`OBJECT_KIND_COMMIT` names a commit in another repository, which `getObject`
+cannot read. Draw it as the commit ids, not as a text diff. A change with the
+same id on both sides changed only its mode, which `oldMode` and `newMode`
+show.
+
 **Pass the path as the name**, although the parser never opens a file. The
 extension is how the language for highlighting is chosen.
 

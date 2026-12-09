@@ -75,6 +75,59 @@ async fn a_created_repository_keeps_its_default_branch() {
     assert_eq!(checked_out.trim(), "trunk");
 }
 
+/// The default branch moves to another existing branch.
+///
+/// A fresh clone lands on it. A branch that does not exist, or a name that
+/// is not a branch, leaves it where it is.
+#[tokio::test]
+async fn a_default_branch_moves_to_another_branch() {
+    let stack = Stack::start().await;
+    let client = stack.client().await;
+    let key = client
+        .create_repository("")
+        .await
+        .unwrap()
+        .repo
+        .unwrap()
+        .key;
+    stack.repos.name(PATH, key.clone());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("work");
+    std::fs::create_dir_all(&local).unwrap();
+    let url = stack.url(PATH);
+    git(&["init", "-b", "main"], Some(&local)).await;
+    git(&["remote", "add", "origin", &url], Some(&local)).await;
+    git(&["commit", "--allow-empty", "-m", "first"], Some(&local)).await;
+    git(&["push", "origin", "main", "main:dev"], Some(&local)).await;
+
+    let moved = client
+        .set_default_branch(&key, "refs/heads/dev")
+        .await
+        .unwrap();
+    assert_eq!(moved.default_branch, "refs/heads/dev");
+    let back = tmp.path().join("back");
+    git(&["clone", &url, back.to_str().unwrap()], Some(tmp.path())).await;
+    let checked_out = git(&["rev-parse", "--abbrev-ref", "HEAD"], Some(&back)).await;
+    assert_eq!(checked_out.trim(), "dev", "a fresh clone lands on it");
+
+    let gone = client
+        .set_default_branch(&key, "refs/heads/gone")
+        .await
+        .expect_err("a branch that does not exist");
+    assert_eq!(status_of(&gone).code(), tonic::Code::FailedPrecondition);
+    for bad in ["main", "refs/tags/v1", "refs/heads/a..b"] {
+        let error = client.set_default_branch(&key, bad).await.expect_err(bad);
+        assert_eq!(
+            status_of(&error).code(),
+            tonic::Code::InvalidArgument,
+            "{bad}"
+        );
+    }
+    let refs = client.list_refs(&key).await.unwrap();
+    assert_eq!(refs.default_branch, "refs/heads/dev");
+}
+
 /// A `default_branch` that is not a branch is refused rather than stored:
 /// it would produce an advertisement no client could resolve.
 #[tokio::test]

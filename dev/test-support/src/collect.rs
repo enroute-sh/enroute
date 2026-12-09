@@ -4,6 +4,11 @@
 //! harness that could not read them here would need a trace backend to see
 //! where its time went.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "spans close on any thread; their wall time is real time"
+)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};

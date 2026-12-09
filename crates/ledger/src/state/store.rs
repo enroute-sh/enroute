@@ -45,13 +45,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use lsm_tree::compaction::Leveled;
 use lsm_tree::{AbstractTree, AnyTree, Cache, Config, Guard, SeqNo, SequenceNumberCounter};
 use parking_lot::{Mutex, RwLock};
 use prost::Message as _;
+use tokio::time::Instant;
 
 use enroute_shared::oid::ObjectFormat;
 
@@ -669,6 +670,10 @@ impl StateStore {
 }
 
 /// Lock the store's directory at `path`, creating it if needed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs once at open, before any timer matters"
+)]
 fn lock(path: &Path) -> Result<File> {
     enroute_shared::durable::create_dir_all(path)?;
     let lock = File::options()

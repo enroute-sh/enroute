@@ -22,10 +22,11 @@ pub struct Reach {
     pub private: bool,
 }
 
-/// A remote's smart-HTTP endpoints.
+/// A remote's smart-HTTP endpoints, and the client that reaches them.
 #[derive(Debug, Clone)]
 pub(super) struct Endpoint {
     base: Url,
+    pub(super) http: reqwest::Client,
 }
 
 impl Endpoint {
@@ -33,14 +34,42 @@ impl Endpoint {
     ///
     /// A name's addresses are checked as the connection resolves them, by
     /// [`PublicOnly`].
-    pub(super) fn parse(url: &str, reach: Reach) -> Result<Self, Error> {
-        let url = Url::parse(url).map_err(|error| Error::Remote(format!("not a URL: {error}")))?;
-        Self::at(url, reach)
+    pub(super) fn parse(url: &str, reach: Reach, http: reqwest::Client) -> Result<Self, Error> {
+        let base = parse_url(url)?;
+        check(&base, reach)?;
+        Ok(Self { base, http })
     }
 
-    fn at(base: Url, reach: Reach) -> Result<Self, Error> {
-        check(&base, reach)?;
-        Ok(Self { base })
+    /// The endpoint at `url`, reached only at `addresses`, which override DNS
+    /// for its host. [`Reach`] does not apply: the caller chose the addresses,
+    /// so there is no lookup left for a name to answer otherwise.
+    pub(super) fn pinned(url: &str, addresses: &[IpAddr]) -> Result<Self, Error> {
+        let base = parse_url(url)?;
+        check(&base, Reach { private: true })?;
+        let http = super::http_client();
+        let http = match base.host() {
+            Some(url::Host::Domain(name)) => {
+                // Port 0 keeps the URL's port, or the scheme's.
+                let pinned: Vec<SocketAddr> = addresses
+                    .iter()
+                    .map(|&address| SocketAddr::new(address, 0))
+                    .collect();
+                http.resolve_to_addrs(name, &pinned)
+            }
+            // A URL that names an address dials it without a lookup, so the
+            // overrides can only agree with it.
+            Some(url::Host::Ipv4(ip)) if addresses.contains(&ip.into()) => http,
+            Some(url::Host::Ipv6(ip)) if addresses.contains(&ip.into()) => http,
+            _ => {
+                return Err(Error::Request(format!(
+                    "{base} names an address that is not one of its address overrides"
+                )));
+            }
+        };
+        Ok(Self {
+            base,
+            http: http.build()?,
+        })
     }
 
     /// Where the remote advertises what it holds.
@@ -78,6 +107,10 @@ impl Endpoint {
         Url::parse(&format!("{base}{suffix}"))
             .map_err(|error| Error::Remote(format!("not a URL: {error}")))
     }
+}
+
+fn parse_url(url: &str) -> Result<Url, Error> {
+    Url::parse(url).map_err(|error| Error::Remote(format!("not a URL: {error}")))
 }
 
 /// Refuse a URL this deployment may not dial.
@@ -223,7 +256,7 @@ mod tests {
     const ANY: Reach = Reach { private: true };
 
     fn refusal(url: &str, reach: Reach) -> String {
-        Endpoint::parse(url, reach)
+        Endpoint::parse(url, reach, reqwest::Client::new())
             .expect_err("refused")
             .to_string()
     }
@@ -231,7 +264,8 @@ mod tests {
     #[test]
     fn refuses_http_unless_the_deployment_allows_it() {
         assert!(refusal("http://example.com/a.git", PUBLIC).contains("https"));
-        Endpoint::parse("http://127.0.0.1:9000/a.git", ANY).expect("allowed");
+        Endpoint::parse("http://127.0.0.1:9000/a.git", ANY, reqwest::Client::new())
+            .expect("allowed");
     }
 
     #[test]
@@ -283,10 +317,76 @@ mod tests {
         assert!(chain.contains("public"), "{chain}");
     }
 
+    /// The pin is where the connection goes, and the deployment's reach does
+    /// not refuse it: `.invalid` never resolves, so only the pin reaches the
+    /// listener, over `http`, on loopback.
+    #[tokio::test]
+    async fn a_pinned_name_is_dialed_at_its_pin_whatever_the_reach() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("bound").port();
+        let host = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("dialed");
+            let mut request = vec![0; 4096];
+            let read = stream.read(&mut request).await.expect("a request");
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .expect("answered");
+            String::from_utf8_lossy(&request[..read]).to_ascii_lowercase()
+        });
+        let client = super::super::Client::new(PUBLIC).expect("a client");
+        let mut remote = super::super::Remote {
+            url: format!("http://git.example.invalid:{port}/a.git"),
+            ..Default::default()
+        };
+
+        let refused = client.list_refs(&remote, &[]).await.expect_err("refused");
+        assert!(matches!(refused, Error::Remote(_)), "{refused}");
+
+        remote.address_overrides = vec![Ipv4Addr::LOCALHOST.into()];
+        let answered = client.list_refs(&remote, &[]).await.expect_err("a 401");
+        assert!(matches!(answered, Error::Unauthorized), "{answered}");
+        let request = host.await.expect("served");
+        assert!(
+            request.contains(&format!("host: git.example.invalid:{port}")),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_url_naming_an_address_must_be_pinned_to_it() {
+        let loopback = [IpAddr::from(Ipv4Addr::LOCALHOST)];
+        Endpoint::pinned("http://127.0.0.1:9000/a.git", &loopback).expect("allowed");
+        let refused = Endpoint::pinned("http://10.0.0.1:9000/a.git", &loopback)
+            .expect_err("refused")
+            .to_string();
+        assert!(refused.contains("address overrides"), "{refused}");
+    }
+
+    #[test]
+    fn a_pin_keeps_every_other_check_on_the_url() {
+        let loopback = [IpAddr::from(Ipv4Addr::LOCALHOST)];
+        for url in [
+            "ssh://example.com/a.git",
+            "https://user:token@example.com/a.git",
+            "https://example.com/a.git?x=1",
+        ] {
+            Endpoint::pinned(url, &loopback).expect_err(url);
+        }
+    }
+
     #[test]
     fn builds_both_endpoints_under_the_repository_path() {
-        let endpoint =
-            Endpoint::parse("https://github.com/acme/widgets.git", ANY).expect("allowed");
+        let endpoint = Endpoint::parse(
+            "https://github.com/acme/widgets.git",
+            ANY,
+            reqwest::Client::new(),
+        )
+        .expect("allowed");
         assert_eq!(
             endpoint.advertisement().expect("a URL").as_str(),
             "https://github.com/acme/widgets.git/info/refs?service=git-receive-pack"

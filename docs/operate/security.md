@@ -121,7 +121,11 @@ development. See
 
 `PushToRemote` and `FetchFromRemote` discard credentials after each call. They
 reject credentials in URLs and redirects, and permit only public `https` hosts
-unless `git.allow_private_remotes` is enabled.
+unless `git.allow_private_remotes` is enabled. A call that sets
+`Remote.address_overrides` is not bound by that setting: Enroute dials the
+addresses the caller supplied, including private ones, so the caller enforces
+which addresses are allowed. See
+[Override address resolution](../reference/push-to-a-remote.md#override-address-resolution).
 
 A deployment holds one application's repositories. Enroute enforces no
 boundary inside that set: every key is reachable by whoever reaches the API

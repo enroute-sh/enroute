@@ -1478,7 +1478,7 @@ impl<R: Id, S> Node<R, S> {
     /// The least position every replica matches, while it sequences:
     /// cells from there may still be sent.
     #[must_use]
-    pub(crate) fn slowest(&self) -> Option<Pos> {
+    pub fn slowest(&self) -> Option<Pos> {
         let s = self.seq.as_ref()?;
         (s.replicas.iter()).map(|&r| s.progress(r).matched).min()
     }
@@ -1658,7 +1658,7 @@ impl<R: Id, S> Node<R, S> {
     /// Tells replica `r` the commit point, if it was not sent it, with
     /// what follows what it was sent: as a resend would, without going
     /// back.
-    pub(crate) fn tell<V>(&mut self, r: R) -> Effects<R, V, S::State>
+    pub fn tell<V>(&mut self, r: R) -> Effects<R, V, S::State>
     where
         S: Store<V>,
     {

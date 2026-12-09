@@ -44,13 +44,15 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use prost::Message as _;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use enroute_shared::proto::{Update, update};
 use enroute_shared::roles::NotHosted;
@@ -180,6 +182,8 @@ pub(super) enum Job {
     /// Sync the store now (everything queued before), then report these
     /// logs settled ([`Input::Settled`]).
     Sync(Vec<u64>),
+    /// A deadline the thread waits for has passed.
+    Wake,
 }
 
 /// An update naming the log's sequencer by its internal URL (empty: none
@@ -448,6 +452,13 @@ pub(super) struct Applier {
     last_sync: Instant,
     /// Batches since they were last logged (`enroute::ledger_timing`).
     stats: Window<Batches>,
+    /// The runtime whose clock the thread reads and whose timers wake it.
+    clock: Handle,
+    /// The queue, for timers to wake the thread on. Weak, so that the
+    /// thread still stops once the loop drops its end.
+    wake: mpsc::WeakUnboundedSender<Job>,
+    /// The earliest wake-up timer set and not yet received.
+    armed: Option<Instant>,
 }
 
 /// What the apply thread did over a window.
@@ -500,6 +511,7 @@ impl Applier {
         logs: impl IntoIterator<Item = (u64, Arc<Mutex<Progress>>)>,
         report: mpsc::UnboundedSender<Input>,
         addresses: Option<Addresses>,
+        wake: mpsc::WeakUnboundedSender<Job>,
     ) -> Applier {
         let logs: HashMap<u64, Log> = logs
             .into_iter()
@@ -529,6 +541,9 @@ impl Applier {
             unsynced,
             last_sync: Instant::now().checked_sub(SYNC_EVERY).unwrap(),
             stats: Window::new(),
+            clock: Handle::current(),
+            wake,
+            armed: None,
         }
     }
 
@@ -542,30 +557,28 @@ impl Applier {
         clippy::panic,
         reason = "a node that cannot persist its state must stop: fail-stop is what replication's safety assumes"
     )]
-    pub(super) fn run(mut self, jobs: &Receiver<Job>) {
-        if let Err(e) = self.serve(jobs) {
+    pub(super) fn run(mut self, mut jobs: mpsc::UnboundedReceiver<Job>) {
+        let clock = self.clock.clone();
+        let _clock = clock.enter();
+        if let Err(e) = self.serve(&mut jobs) {
             panic!("apply thread: {e:#}");
         }
     }
 
-    fn serve(&mut self, jobs: &Receiver<Job>) -> Result<()> {
+    fn serve(&mut self, jobs: &mut mpsc::UnboundedReceiver<Job>) -> Result<()> {
         if let Some(flushed) = self.sync(true, Vec::new())? {
             flushed.wait().context("syncing the state store")?;
         }
         loop {
-            let mut wait = if self.unsynced.is_empty() {
-                Duration::from_secs(3600)
-            } else {
-                SYNC_EVERY.saturating_sub(self.last_sync.elapsed())
-            };
+            let mut due = (!self.unsynced.is_empty()).then(|| self.last_sync + SYNC_EVERY);
             if !self.behind.is_empty() {
-                wait = wait.min(RESYNC_POLL);
+                let poll = Instant::now() + RESYNC_POLL;
+                due = Some(due.map_or(poll, |d| d.min(poll)));
             }
             let mut batch = Vec::new();
-            match jobs.recv_timeout(wait) {
-                Ok(j) => batch.push(j),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+            match self.next(jobs, due) {
+                Some(j) => batch.push(j),
+                None => break,
             }
             while batch.len() < BATCH
                 && let Ok(j) = jobs.try_recv()
@@ -589,6 +602,45 @@ impl Applier {
         // The store flushes its memtables as it closes (no WAL to replay
         // at the next open).
         Ok(())
+    }
+
+    /// The next job, waiting for it until `due` ([`Job::Wake`] then); None
+    /// once the loop has dropped its end.
+    fn next(
+        &mut self,
+        jobs: &mut mpsc::UnboundedReceiver<Job>,
+        due: Option<Instant>,
+    ) -> Option<Job> {
+        match jobs.try_recv() {
+            Ok(j) => Some(j),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) if due.is_some_and(|at| at <= Instant::now()) => {
+                Some(Job::Wake)
+            }
+            Err(TryRecvError::Empty) => {
+                if let Some(at) = due {
+                    self.wake_at(at);
+                }
+                jobs.blocking_recv()
+            }
+        }
+    }
+
+    /// Set a timer that wakes the thread at `at`, unless one wakes it
+    /// sooner. A Tokio timer, so that a paused clock moves it.
+    fn wake_at(&mut self, at: Instant) {
+        if self.armed.is_some_and(|a| a <= at) {
+            return;
+        }
+        self.armed = Some(at);
+        let wake = self.wake.clone();
+        // A runtime that has shut down drops the task instead.
+        drop(self.clock.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            if let Some(tx) = wake.upgrade() {
+                drop(tx.send(Job::Wake));
+            }
+        }));
     }
 
     /// Run a batch of jobs: apply, evaluate, publish, answer, report. Each
@@ -907,6 +959,7 @@ impl Applier {
             Job::Apply { .. } | Job::Evaluate { .. } => {
                 bail!("an Apply or Evaluate job reached the other-job path")
             }
+            Job::Wake => self.armed = None,
             Job::Host {
                 log,
                 root,

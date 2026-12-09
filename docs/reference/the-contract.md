@@ -27,9 +27,9 @@ without the proto files.
 | --- | --- | --- |
 | [`RepositoryService`](#repositoryservice) | `CreateRepository`, `GetRepository`, `ListRepositories`, `DeleteRepository` | Create, inspect, list, and delete repositories |
 | [`RefService`](#refservice) | `ListRefs`, `UpdateRefs`, `IsAncestor` | Read refs, move them, and ask about ancestry |
-| [`ObjectService`](#objectservice) | `GetObject`, `ListTree`, `ListCommits`, `DiffCommit`, `FindMergeBases` | Read objects, trees, history, and diffs |
+| [`ObjectService`](#objectservice) | `GetObject`, `StatObjects`, `ListTree`, `ListCommits`, `DiffCommit`, `FindMergeBases` | Read objects, trees, history, and diffs |
 | [`CommitService`](#commitservice) | `CreateCommit` | Make a commit from file changes |
-| [`SyncService`](#syncservice) | `PushToRemote`, `FetchFromRemote` | Send refs to, or bring refs from, another Git server |
+| [`SyncService`](#syncservice) | `PushToRemote`, `ListRemoteRefs`, `FetchFromRemote` | Send refs to, or bring refs from, another Git server |
 
 Every service is in the `enroute.api.v1alpha1` package. `v1alpha1` can change
 in any release before 1.0.
@@ -106,19 +106,20 @@ compute node. A call that returns after a write, such as `CreateCommit` or
 
 ### Pages and partial results
 
-`ListRepositories` and `ListCommits` return pages. Send `next_page_token` back
+`ListRepositories`, `ListCommits`, and `ListTree` return pages. Send `next_page_token` back
 as `page_token` until it is empty. Do not treat a short page as the last page.
 A page token is opaque, and it belongs to the request that produced it.
 
-`ListTree`, `DiffCommit`, and `FindMergeBases` stop at a server limit and say
+`DiffCommit` and `FindMergeBases` stop at a server limit and say
 so with a flag. Check the flag before you present a result as complete.
 
 | RPC | Limit | Signal |
 | --- | --- | --- |
 | `ListRepositories` | 100 repositories per page | `next_page_token` |
-| `ListCommits` | 100 commits per page | `next_page_token` |
-| `ListTree` | 50,000 entries | `truncated` |
+| `ListCommits` | 100 commits per page; with `path`, 100,000 commits walked | `next_page_token` |
+| `ListTree` | 50,000 entries per page | `next_page_token` |
 | `DiffCommit` | 50,000 changes, or 10,000 tree reads | `truncated` |
+| `DiffCommit` with `renames` | 1,000,000 delete and add pairs, 256 MiB of distinct blobs read, or 256 Mi chunk steps scoring them | `renames_incomplete` |
 | `FindMergeBases` | 250,000 commits walked | `exhausted` |
 | `CreateCommit` | 32 MiB per request | `OUT_OF_RANGE` |
 
@@ -129,7 +130,7 @@ RPC lists the others that it returns.
 
 | Status | Cause |
 | --- | --- |
-| `INVALID_ARGUMENT` | The request has no `repo`, a key that breaks the rules above, a malformed object ID, or a field that breaks a rule of the RPC. The message says which |
+| `INVALID_ARGUMENT` | The request has no `repo`, a key that breaks the rules above, a malformed object ID or one of the repository's other object format (40 hex digits in a SHA-256 repository, 64 in a SHA-1 one), or a field that breaks a rule of the RPC. The message says which |
 | `NOT_FOUND` | The repository does not exist (`no such repository`), or an object that the request names is not in it (`no object <id>`) |
 | `INTERNAL` | Storage or the ledger failed. The message is `internal error`, and the node logs the cause at `ERROR` |
 | `UNAVAILABLE` | The compute node cannot reach the ledger (`no ledger node is alive`), or the connection to Enroute failed. Retry with backoff |
@@ -139,8 +140,9 @@ status. The RPC succeeds and the response describes the refusal.
 
 ## `RepositoryService`
 
-Creates, reads, lists, and deletes repositories. Enroute stores a repository
-under the key that you give it and holds no owner, name, or permission for it.
+Creates, reads, lists, and deletes repositories, and moves their default
+branch. Enroute stores a repository under the key that you give it and holds
+no owner, name, or permission for it.
 
 ### `Repository`
 
@@ -169,9 +171,11 @@ The response holds the `Repository`.
 - **Creation only.** `default_branch` and `object_format` are read only by the
   call that creates the repository. A later call that names different values
   does not fail and does not change the repository. Compare the response with
-  the request if the difference matters.
+  the request if the difference matters. To move the default branch later, use
+  [`SetDefaultBranch`](#setdefaultbranch).
 - **Before the first push.** To give a repository a default branch other than
-  `refs/heads/main`, call `CreateRepository` before the first push creates it.
+  `refs/heads/main` from the start, call `CreateRepository` before the first
+  push creates it.
 
 | Status | Cause |
 | --- | --- |
@@ -298,6 +302,47 @@ grpcurl -plaintext -d '{"repo": {"key": "acme/gadgets"}}' \
 
 ```json
 {}
+```
+
+### `SetDefaultBranch`
+
+Points `HEAD` at another branch of the repository.
+
+| Request field | Type | Description |
+| --- | --- | --- |
+| `repo` | `RepoKey` | Required. The key of the repository. |
+| `default_branch` | `string` | Required. The full name of an existing branch, such as `refs/heads/trunk`. |
+
+The response holds the `Repository` with its new `default_branch`.
+
+- **An existing branch only.** Push or fetch the branch first. A fresh clone
+  checks out the new default branch.
+- **Idempotent.** Naming the branch that `HEAD` already points to succeeds and
+  changes nothing, even before the branch has a commit.
+- **It stays.** `HEAD` keeps naming the branch, as it keeps one set at
+  creation. A push cannot delete it.
+
+| Status | Cause |
+| --- | --- |
+| `INVALID_ARGUMENT` | `default_branch` is not a valid branch name under `refs/heads/` |
+| `FAILED_PRECONDITION` | The branch does not exist in the repository, and `HEAD` does not already name it |
+
+```sh
+grpcurl -plaintext \
+  -d '{"repo": {"key": "acme/gadgets"}, "defaultBranch": "refs/heads/trunk"}' \
+  127.0.0.1:50051 enroute.api.v1alpha1.RepositoryService/SetDefaultBranch
+```
+
+```json
+{
+  "repository": {
+    "repo": {
+      "key": "acme/gadgets"
+    },
+    "defaultBranch": "refs/heads/trunk",
+    "objectFormat": "OBJECT_FORMAT_SHA1"
+  }
+}
 ```
 
 ## `RefService`
@@ -514,6 +559,74 @@ A `TreeEntry` and a `FileChange` hold a path as a `string`. Git stores a path
 as bytes that need not be UTF-8. A path that is not valid UTF-8 arrives with
 the invalid sequences replaced.
 
+### Revisions
+
+Each RPC here except `StatObjects`, which takes object ids only, names its
+objects by id or by revision. Each id field has a
+`Revision` field beside it, such as `object_id` and `revision`. Set one
+of the two. Setting both, or neither where one is required, is
+`INVALID_ARGUMENT`. Enroute resolves a revision on the same snapshot that the
+call reads, so the two agree.
+
+A revision is a subset of what `git rev-parse` takes:
+
+1. A full object id, `HEAD`, or a ref. A short name is looked up in Git's
+   order: `X`, `refs/X`, `refs/tags/X`, `refs/heads/X`, `refs/remotes/X`,
+   then `refs/remotes/X/HEAD`. A tag wins over a branch of the same name.
+1. Then any of `^`, `^N`, `~`, `~N`, `^{}`, and
+   `^{commit|tree|blob|tag|object}`.
+1. Then an optional `:path`, spelled as `ListTree`'s `path` is, such as
+   `main:src/lib.rs`.
+
+Abbreviated ids, reflogs such as `main@{1}`, ranges such as `a..b`, and
+`:/text` are `INVALID_ARGUMENT`. A ref, a parent, or a path that is not there
+is `NOT_FOUND`. An empty `spec` is `INVALID_ARGUMENT`; send `HEAD` for the
+default branch.
+
+| `Revision` field | Type | Description |
+| --- | --- | --- |
+| `spec` | `string` | The revision, such as `main~1` or `v1.0:src`. |
+
+The first message of the response holds a `ResolvedRevision` for each
+revision the request set. A `ListTree` or `DiffCommit` with nothing to list
+sends one empty batch to hold it; by id, it sends none.
+
+| `ResolvedRevision` field | Type | Description |
+| --- | --- | --- |
+| `object_id` | `ObjectId` | What the revision names, before the RPC peels it. For `main`, the commit, even in `ListTree`. |
+| `refname` | `string` | The full name of the ref the revision started from, such as `refs/heads/main`. Empty when it started from an object id. |
+
+Use `object_id` to pin later calls to what this one read. Use `refname` to
+check which ref the revision was read from, for example to refuse refs your
+application hides.
+
+An annotated tag is peeled to what it tags wherever the RPC takes a commit or
+a tree, whether it is named by id or by revision. `GetObject` returns the tag
+itself; send `v1.0^{}` for what it tags.
+
+### `StatObjects`
+
+Returns the kind and decoded size of up to 10,000 objects in one request,
+without reading their contents. Requests with more than 10,000 IDs return
+`INVALID_ARGUMENT`.
+
+| Request field | Type | Description |
+| --- | --- | --- |
+| `repo` | `RepoKey` | Required. The key of the repository. |
+| `object_ids` | repeated `ObjectId` | Object IDs to inspect, in request order. May be empty. |
+
+`objects` contains one `StatObject` per requested ID in the same order,
+including duplicate IDs. A missing object has `OBJECT_KIND_UNSPECIFIED` and
+size `0`; it does not fail the batch.
+
+| `StatObject` field | Type | Description |
+| --- | --- | --- |
+| `kind` | `ObjectKind` | The object's kind, or `OBJECT_KIND_UNSPECIFIED` when it is missing. |
+| `size` | `uint64` | The decoded size in bytes, as `ObjectHeader.size` reports it. |
+
+Invalid IDs return `INVALID_ARGUMENT`,
+and a missing repository returns `NOT_FOUND`.
+
 ### `GetObject`
 
 Streams one object: a header, then its bytes.
@@ -521,7 +634,8 @@ Streams one object: a header, then its bytes.
 | Request field | Type | Description |
 | --- | --- | --- |
 | `repo` | `RepoKey` | Required. The key of the repository. |
-| `object_id` | `ObjectId` | Required. The object. Any kind. |
+| `object_id` | `ObjectId` | The object. Any kind. Set this or `revision`. |
+| `revision` | `Revision` | The object as a [revision](#revisions), such as `main:README.md`. |
 
 The response is a stream. The first message holds `header`; every later
 message holds `data`.
@@ -530,6 +644,7 @@ message holds `data`.
 | --- | --- | --- |
 | `header.kind` | `ObjectKind` | `OBJECT_KIND_COMMIT`, `OBJECT_KIND_TREE`, `OBJECT_KIND_BLOB`, or `OBJECT_KIND_TAG`. |
 | `header.size` | `uint64` | The size of the object in bytes, uncompressed. The `data` chunks add up to it. |
+| `header.resolved` | `ResolvedRevision` | What `revision` resolved to. Set only when the request set `revision`. |
 | `data` | `bytes` | The next chunk of the object, up to 512 KiB. |
 
 Read `header.size` before you read on, for example to refuse to render a
@@ -559,36 +674,57 @@ The `data` is `pub fn widget() {}` and a newline, in base64.
 
 ### `ListTree`
 
-Streams every path under a tree, recursively.
+Streams the paths under a tree, a page at a time: all of them, recursively,
+or one directory.
 
 | Request field | Type | Description |
 | --- | --- | --- |
 | `repo` | `RepoKey` | Required. The key of the repository. |
-| `object_id` | `ObjectId` | Required. A commit or a tree. A commit means its root tree. |
+| `object_id` | `ObjectId` | A commit or a tree, or a tag of one. A commit means its root tree. Set this or `revision`. |
+| `revision` | `Revision` | `object_id` as a [revision](#revisions), such as `main`. |
+| `path` | `string` | The directory to list, from the root of the tree. Names are joined by single slashes, with no leading or trailing slash and no `.` or `..`, such as `src/lib`. Empty is the root. |
+| `depth` | `uint32` | How many levels below `path` to list. `0` lists all of them; `1` lists the directory itself, as a file browser shows it. |
+| `submodules` | `bool` | List submodules as `OBJECT_KIND_COMMIT` entries naming the commit they pin. Off by default. |
+| `limit` | `uint32` | The most entries a page holds. `0` and anything above 50,000 mean 50,000. |
+| `page_token` | `string` | A `next_page_token` to resume from. Send it with the same request. Empty starts at the first entry. The token names the tree the first page listed, so later pages list that tree even after a branch moves. |
 
-The response is a stream of batches.
+The response is a stream of batches of up to 1,000 entries each, which make
+up one page.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `entries` | `TreeEntry[]` | The next batch of entries. |
-| `truncated` | `bool` | The walk stopped at 50,000 entries. The entries sent are a part of the tree. |
+| `truncated` | `bool` | Set in the last batch when more pages follow, with `next_page_token`. |
+| `next_page_token` | `string` | Set in the last batch when more pages follow. Send it back as `page_token`. Empty on the last page. |
+| `resolved` | `ResolvedRevision` | What `revision` resolved to, in the first batch of the first page. |
 
 | `TreeEntry` field | Type | Description |
 | --- | --- | --- |
 | `path` | `string` | The path from the root of the tree, `/`-separated, with no leading `/`. |
-| `kind` | `ObjectKind` | `OBJECT_KIND_BLOB` for a file or a symbolic link, `OBJECT_KIND_TREE` for a directory. |
-| `object_id` | `ObjectId` | The blob or the tree. |
+| `kind` | `ObjectKind` | `OBJECT_KIND_BLOB` for a file or a symbolic link, `OBJECT_KIND_TREE` for a directory, `OBJECT_KIND_COMMIT` for a submodule when `submodules` is set. |
+| `object_id` | `ObjectId` | The blob or the tree, or the commit a submodule pins. |
+| `file_mode` | `FileMode` | For a blob, `FILE_MODE_REGULAR`, `FILE_MODE_EXECUTABLE`, or `FILE_MODE_SYMLINK` (the blob is the link's target). `FILE_MODE_UNSPECIFIED` for a directory or a submodule. |
+| `size` | `uint64` | A blob's size in bytes. `0` for a directory or a submodule. |
 
-- **Breadth first.** Every entry at one depth arrives before any entry below
-  it. Order within a depth is not defined.
+- **Paths from the root.** An entry's path starts at the root of the tree,
+  whichever directory `path` names, so a path means the same thing however it
+  was listed.
+- **Git's order.** Entries arrive in the order `git ls-tree -r -t` prints
+  them: each directory's entries in its tree's order, where a directory sorts
+  as its name followed by `/`, and each directory followed at once by the
+  entries under it.
 - **Directories too.** A directory is an entry as well as the files in it.
-- **No submodules.** A submodule entry (a gitlink) is left out.
-- **No mode and no size.** `ListTree` reads trees only, so its cost grows with
-  the number of directories, not files. Read a file's size with `GetObject`.
+- **No submodules by default.** A submodule entry (a gitlink) is left out
+  unless `submodules` is set. Its commit need not be stored here.
+- **A file's type, not git's mode.** Git writes a mode such as `100664` in
+  some old trees; it reads as `FILE_MODE_REGULAR`, the file git checks out.
+- **Sizes cost no blob read.** Enroute keeps each object's size beside its
+  kind, so a listing still costs one read per directory, not per file.
 
 | Status | Cause |
 | --- | --- |
-| `INVALID_ARGUMENT` | `object_id` is a blob or a tag |
+| `INVALID_ARGUMENT` | The object is a blob, or a tag of one, `path` names a file, `path` is malformed, such as `/src`, `src/` or `src//lib`, or `page_token` is not from a listing of this directory |
+| `NOT_FOUND` | `path` is not in the tree, or `revision` names nothing |
 
 ```sh
 grpcurl -plaintext -d '{
@@ -605,7 +741,9 @@ grpcurl -plaintext -d '{
       "kind": "OBJECT_KIND_BLOB",
       "objectId": {
         "hex": "cd7f97a073a7146364987c8afb05c89a4ae1a7f1"
-      }
+      },
+      "fileMode": "FILE_MODE_REGULAR",
+      "size": "10"
     },
     {
       "path": "src",
@@ -623,7 +761,9 @@ grpcurl -plaintext -d '{
       "kind": "OBJECT_KIND_BLOB",
       "objectId": {
         "hex": "0e489d4c5ae27b6e6c9e48f7ebda4889cad31b72"
-      }
+      },
+      "fileMode": "FILE_MODE_REGULAR",
+      "size": "19"
     }
   ]
 }
@@ -636,14 +776,17 @@ Streams the history of a commit, newest first, along first parents.
 | Request field | Type | Description |
 | --- | --- | --- |
 | `repo` | `RepoKey` | Required. The key of the repository. |
-| `commit_id` | `ObjectId` | Required. The newest commit of the walk, such as a branch tip from `ListRefs`. |
+| `commit_id` | `ObjectId` | The newest commit of the walk, such as a branch tip from `ListRefs`, or a tag of it. Set this or `revision`. |
+| `revision` | `Revision` | `commit_id` as a [revision](#revisions), such as `main`. |
 | `limit` | `uint32` | The most commits to return. Zero, or more than 100, means 100. |
-| `page_token` | `string` | The `next_page_token` of the previous page. Empty starts at `commit_id`. |
+| `page_token` | `string` | The `next_page_token` of the previous page. Empty starts at `commit_id` or `revision`, which a later page does not read. |
+| `path` | `string` | Only the commits that changed what is at this path, spelled as `ListTree`'s `path` is, such as `src/lib.rs`. Empty lists every commit. Send the same `path` with each `page_token`. |
 
 | Response field | Type | Description |
 | --- | --- | --- |
 | `commits` | `Commit[]` | The commits of this page, newest first. |
 | `next_page_token` | `string` | Where the next page starts. Empty when the walk reached a commit with no parent. |
+| `resolved` | `ResolvedRevision` | What `revision` resolved to, on the first page. |
 
 | `Commit` field | Type | Description |
 | --- | --- | --- |
@@ -659,10 +802,28 @@ Streams the history of a commit, newest first, along first parents.
   is still reported.
 - **Identities are as stored.** A name or an email that is not valid UTF-8
   arrives with the invalid sequences replaced.
+- **A path's history.** With `path`, the answer is what
+  `git log --first-parent -- <path>` lists: the commits whose entry at the
+  path differs from their first parent's, in ID or in mode, and a root commit
+  that has the path. A path can name a file or a directory. Renames are not followed.
+- **Short pages.** With `path`, one page walks at most 100,000 commits, so a
+  page of a rarely changed path can be short or empty and still have a
+  `next_page_token`.
+- **The cost of a path's history.** With `path`, a page reads the trees on
+  the path for each commit it walks, so its cost grows with the commits
+  walked, not with the commits returned. A page of a path that changes often
+  ends early. A page of a path that rarely changes, such as a license file,
+  walks up to 100,000 commits even with `limit: 1`. On a history of tens of
+  thousands of commits that takes hundreds of milliseconds when the node has
+  the repository's layers locally, and seconds when it reads them from the
+  object store. To show the last commit of each entry in a directory, cache
+  each answer by the commit you started from: the history below a commit does
+  not change.
 
 | Status | Cause |
 | --- | --- |
-| `INVALID_ARGUMENT` | `commit_id` is not a commit, or `page_token` is not a token |
+| `INVALID_ARGUMENT` | The start is not a commit, or `page_token` is not a token |
+| `NOT_FOUND` | `revision` names nothing |
 
 ```sh
 grpcurl -plaintext -d '{
@@ -712,14 +873,18 @@ and gets "Add the widget function", whose `body` is
 
 ### `DiffCommit`
 
-Streams the paths that differ between a commit and a base, with the blobs on
-each side.
+Streams the paths that differ between a commit and a base, with the entry on
+each side: a blob, or the commit a submodule pins.
 
 | Request field | Type | Description |
 | --- | --- | --- |
 | `repo` | `RepoKey` | Required. The key of the repository. |
-| `commit_id` | `ObjectId` | Required. The commit to diff. |
-| `base_commit_id` | `ObjectId` | The commit to diff against. Unset means the first parent of `commit_id`. |
+| `commit_id` | `ObjectId` | The commit to diff, or a tag of it. Set this or `revision`. |
+| `revision` | `Revision` | `commit_id` as a [revision](#revisions). |
+| `base_commit_id` | `ObjectId` | The commit to diff against. Unset, with `base_revision` unset too, means the first parent of the commit. |
+| `base_revision` | `Revision` | `base_commit_id` as a [revision](#revisions). Set at most one of the two. |
+| `paths` | `string[]` | Only the changes at these paths, and under them for a directory. Each is spelled as [`ListTree`](#listtree) `path` is. Empty means every path. |
+| `renames` | `RenameDetection` | Pair deletes and adds as renames. `min_similarity_percent` is as in `git diff -M<n>%`: zero means git's default of 50, and 100 pairs identical entries only. Unset reports a rename as a delete and an add. |
 
 The response is a stream of batches.
 
@@ -727,12 +892,19 @@ The response is a stream of batches.
 | --- | --- | --- |
 | `changes` | `FileChange[]` | The next batch of changes, ordered by path across the whole response. |
 | `truncated` | `bool` | The diff stopped at a limit. The changes sent are the first part of the answer, in path order. |
+| `resolved`, `base_resolved` | `ResolvedRevision` | What `revision` and `base_revision` resolved to, in the first batch. |
+| `renames_incomplete` | `bool` | In the last batch: a limit stopped the comparison of contents. Identical entries are still paired. |
 
 | `FileChange` field | Type | Description |
 | --- | --- | --- |
 | `path` | `string` | The path from the root of the tree. |
-| `old_object_id` | `ObjectId` | The blob in the base. Unset when the commit adds the path. |
-| `new_object_id` | `ObjectId` | The blob in the commit. Unset when the commit deletes the path. |
+| `old_object_id` | `ObjectId` | The blob or submodule commit in the base. Unset when the commit adds the path. |
+| `new_object_id` | `ObjectId` | The blob or submodule commit in the commit. Unset when the commit deletes the path. |
+| `old_kind`, `new_kind` | `ObjectKind` | `OBJECT_KIND_BLOB`, or `OBJECT_KIND_COMMIT` for a submodule. Unspecified for a side that does not exist. |
+| `old_mode`, `new_mode` | `FileMode` | A blob's mode, as `TreeEntry.file_mode` reports it. Unspecified for a submodule and for a side that does not exist. |
+| `old_size`, `new_size` | `uint64` | A blob's decoded size, read without reading the blob. Unset for a submodule and for a side that does not exist. |
+| `old_path` | `string` | For a rename, the path in the base. Empty otherwise. |
+| `similarity_percent` | `uint32` | For a rename, how alike the two sides are, from 1 to 100, as git's `R087` reports it. Zero otherwise. |
 
 - **What a commit changed.** With no `base_commit_id`, the diff is against the
   first parent. A merge then shows what it landed on the branch, not
@@ -741,17 +913,36 @@ The response is a stream of batches.
 - **What a branch changed.** Diff the branch tip against its merge base with
   the target, from [`FindMergeBases`](#findmergebases). A diff against the
   target's tip shows the target's newer commits as reversed changes.
-- **No rename detection.** A rename is a delete and an add.
-- **Content only.** A change of mode alone, such as making a file executable,
-  and a change to a submodule are not reported.
-- **File to directory.** A path that changed between a file and a directory
-  is a delete and an add of the paths under it.
+- **Renames on request.** Without `renames`, a rename is a delete and an add.
+  With it, a delete and an add pair as `git diff -M` pairs them, with git's
+  similarity score, and arrive as one change at the new path. Only regular
+  files are compared by content. A symbolic link or a submodule pairs only
+  with an identical one of its own kind, never with a regular file. A rename
+  can also change the mode, so read both modes. Renames pair only among the
+  selected `paths`: to follow a file across a rename, pass both paths. Copies
+  and broken pairs (`-C`, `-B`) are not detected. A missing blob that must be
+  compared fails the call rather than reading as empty.
+- **Some paths.** `paths` selects what `git diff -- <path>...` selects, with
+  each path taken literally rather than as a pattern. A path need not exist on
+  either side. The diff reads no directory that holds no selected path, and
+  `truncated` counts only the selected changes. To show what each commit of a
+  file's history changed, pass the path you gave `ListCommits` as `path`.
+- **Modes and submodules.** A change of mode alone, such as making a file
+  executable, is a change with the same ID on both sides. A path whose kind
+  or mode type changed, such as a file that became a symbolic link or a
+  submodule, is one change, as `git diff --raw` reports it with status `T`.
+  A submodule's commit is in another repository, so `GetObject` cannot read
+  it.
+- **File to directory.** A path that changed between a file or a submodule
+  and a directory is a delete and an add of the paths under it.
 - **No contents.** Read each blob with `GetObject`, and compute the line diff
-  in your application.
+  in your application. Use `old_size` and `new_size` to skip blobs too large
+  to show before you read them.
 
 | Status | Cause |
 | --- | --- |
-| `INVALID_ARGUMENT` | `commit_id` or `base_commit_id` is not a commit |
+| `INVALID_ARGUMENT` | The commit or the base is not a commit, a path in `paths` is malformed, or `min_similarity_percent` is over 100 |
+| `NOT_FOUND` | `revision` or `base_revision` names nothing |
 
 ```sh
 grpcurl -plaintext -d '{
@@ -793,12 +984,14 @@ Returns the commits where two histories last met, as
 | Request field | Type | Description |
 | --- | --- | --- |
 | `repo` | `RepoKey` | Required. The key of the repository. |
-| `commit_id_a`, `commit_id_b` | `ObjectId` | Required. The two commits, in either order. |
+| `commit_id_a`, `commit_id_b` | `ObjectId` | The two commits, in either order, or tags of them. Set each one or its revision. |
+| `revision_a`, `revision_b` | `Revision` | The two commits as [revisions](#revisions). A revision that names nothing is `NOT_FOUND`. |
 
 | Response field | Type | Description |
 | --- | --- | --- |
 | `base_commit_ids` | `ObjectId[]` | The merge bases, as a set in no defined order. |
 | `exhausted` | `bool` | The walk stopped at its limit before it finished. `base_commit_ids` is then not the answer. |
+| `resolved_a`, `resolved_b` | `ResolvedRevision` | What `revision_a` and `revision_b` resolved to. |
 
 - **Usually one base.** A criss-cross history has more than one. Choosing
   between them is your application's decision.
@@ -928,8 +1121,9 @@ ERROR:
 
 ## `SyncService`
 
-`PushToRemote` sends refs from a repository to another Git server, and
-`FetchFromRemote` brings refs from another Git server into a repository.
+`PushToRemote` sends refs from a repository to another Git server,
+`ListRemoteRefs` reads another Git server's refs, and `FetchFromRemote` brings
+refs or objects from it into a repository.
 Enroute acts as the Git client. Each call carries its remote URL and
 credentials, and Enroute discards them when the call ends.
 

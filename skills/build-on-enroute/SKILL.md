@@ -113,7 +113,7 @@ and nothing compiles. Give it the endpoint URL:
 docker run --rm -d --name enroute \
   -p 8080:8080 -p 50051:50051 -v enroute-dev:/data \
   --add-host=host.docker.internal:host-gateway \
-  ghcr.io/enroute-sh/enroute:0.4.1 dev --dir /data --host 0.0.0.0 \
+  ghcr.io/enroute-sh/enroute:0.4.2 dev --dir /data --host 0.0.0.0 \
   --hooks http://host.docker.internal:3000/api/enroute/hooks
 ```
 
@@ -260,8 +260,9 @@ Point the user at [the docs] for the reference version of everything here.
 ## When the user asks for a pattern
 
 The patterns are protected branches, merge requests, a merge queue, checks,
-private repositories, CI on push, a mirror to GitHub, a repository browser, a
-file tree, and a diff on a page. A request as broad as "build the UI" is those
+private repositories, CI on push, a mirror to GitHub, an import from another
+host under renamed refs, a repository browser, a file tree, and a diff on a
+page. A request as broad as "build the UI" is those
 last three. They are recipes, not something to invent. `references/recipes.md`
 is the index: the rules every recipe assumes, and one line per recipe. Read
 it, then open the one file the user asked for. Never the whole directory.

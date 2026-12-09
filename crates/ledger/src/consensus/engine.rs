@@ -60,7 +60,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -70,7 +70,9 @@ use raft::prelude::*;
 use raft::{Config as RaftCfg, RawNode, StateRole};
 use raft_engine::LogBatch;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
+use enroute_shardlog::{Request, Store as _, Synced, Terms};
 use enroute_shared::auth::Bearer;
 use enroute_shared::proto::{RepoSummary, Update};
 use enroute_shared::roles::NotHosted;
@@ -90,7 +92,6 @@ use super::repo::load;
 use super::repo::{self, LedgerStore, RepoLog};
 use super::root::{self, Change, Directory, ROOT, ROOT_START, SharedRoot, hosts};
 use super::root_store::{LogMeta, LogStore, fetch};
-use super::shardlog::{Request, Store as _, Synced, Terms};
 use super::stats::{Window, pct, per, rate};
 use super::transport::{
     Addresses, Frame, Transport, frame as framed, root_frame, root_message, url_of,
@@ -369,7 +370,7 @@ struct Loop {
     /// logs, installed states, new logs' starts).
     batch: LogBatch,
     /// The apply thread's queue.
-    applier: std::sync::mpsc::Sender<Job>,
+    applier: mpsc::UnboundedSender<Job>,
     /// Logs started (hosted, or reset to a snapshot) from states handed to
     /// the apply thread since the last round: one sync makes those durable.
     settling: Vec<u64>,
@@ -642,17 +643,18 @@ impl Engine {
         let transport = peers.map(|(a, bearer)| Transport::new(id, a, bearer, tx.clone()));
         let purge_db = db.downgrade();
         let (weak_state, weak_db) = (Arc::downgrade(&state), db.downgrade());
-        let (jobs, queue) = std::sync::mpsc::channel();
+        let (jobs, queue) = mpsc::unbounded_channel();
         let applier = Applier::new(
             state.clone(),
             db.clone(),
             repos.iter().map(|(&id, r)| (id, r.progress.clone())),
             tx.clone(),
             addresses.clone(),
+            jobs.downgrade(),
         );
         let apply_thread = std::thread::Builder::new()
             .name("ledger-apply".into())
-            .spawn(move || applier.run(&queue))?;
+            .spawn(move || applier.run(queue))?;
         let boot = rand::random::<u64>() | 1;
         // Replay the entries recovery did not (it stops at none, but a
         // log's committed suffix past its state's is handed over here).
@@ -703,7 +705,7 @@ impl Engine {
         tokio::spawn(async move {
             // The loop, and with it the stores, are dropped when it returns;
             // the apply thread then finishes its queue and drops its own.
-            lp.run(rx).await;
+            run_or_exit(lp, rx).await;
             drop(tokio::task::spawn_blocking(move || apply_thread.join()).await);
             if done.send(true).is_err() {
                 tracing::debug!("nobody waits for the engine to stop");
@@ -1214,9 +1216,18 @@ fn fail_stop(e: &anyhow::Error) -> ! {
     panic!("consensus engine: {e:#}");
 }
 
+/// Run the loop. If it panics, the process exits so that a supervisor
+/// restarts the node: a node that cannot keep its state must stop.
+async fn run_or_exit(lp: Loop, rx: mpsc::UnboundedReceiver<Input>) {
+    if let Err(e) = tokio::spawn(lp.run(rx)).await {
+        tracing::error!("consensus engine failed, exiting: {e}");
+        std::process::exit(70);
+    }
+}
+
 /// Hand the apply thread a job. It stops only with the loop or by
 /// failing, and a node whose apply thread failed stops.
-fn hand(applier: &std::sync::mpsc::Sender<Job>, job: Job) {
+fn hand(applier: &mpsc::UnboundedSender<Job>, job: Job) {
     if let Err(e) = applier.send(job) {
         fail_stop(&anyhow::anyhow!("the apply thread stopped: {e}"));
     }

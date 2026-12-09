@@ -197,8 +197,9 @@ async fn single_node(git: &Git, single: &Server) -> Acked {
 ///
 /// Its store id is its Raft id, so it stays the only voter of every log
 /// and becomes the only member; later members join each log.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn one_node_grows_into_a_replicated_ledger() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let git = Git::new();

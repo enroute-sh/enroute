@@ -390,6 +390,11 @@ pub struct Git {
     pub allow_private_remotes: bool,
     /// A push with an object larger than this fails, as does an API commit.
     pub max_object_size: ByteSize,
+    /// A push, or a `SyncService.FetchFromRemote`, whose pack is larger than
+    /// this fails.
+    ///
+    /// Unset takes a pack of any size.
+    pub max_pack_size: Option<ByteSize>,
 }
 
 impl Default for Git {
@@ -399,6 +404,7 @@ impl Default for Git {
             default_object_format: ObjectFormat::Sha1,
             allow_private_remotes: false,
             max_object_size: ByteSize(defaults().compute.max_object_bytes),
+            max_pack_size: None,
         }
     }
 }
@@ -465,6 +471,7 @@ impl Config {
         config.compute.create_on_push = self.git.create_on_push;
         config.compute.default_object_format = self.git.default_object_format;
         config.compute.max_object_bytes = self.git.max_object_size.as_u64();
+        config.compute.max_pack_bytes = self.git.max_pack_size.as_ref().map(ByteSize::as_u64);
         Ok(config)
     }
 
@@ -1057,6 +1064,15 @@ mod tests {
         let toml = format!("{NODE}[git]\ncreate_on_push = false\n");
         let config = Config::from_str(&toml).unwrap();
         assert!(!config.node().unwrap().compute.create_on_push);
+    }
+
+    #[test]
+    fn max_pack_size_reaches_the_engine() {
+        let config = Config::from_str(NODE).unwrap();
+        assert_eq!(config.node().unwrap().compute.max_pack_bytes, None);
+        let toml = format!("{NODE}[git]\nmax_pack_size = \"2 GiB\"\n");
+        let config = Config::from_str(&toml).unwrap();
+        assert_eq!(config.node().unwrap().compute.max_pack_bytes, Some(2 << 30));
     }
 
     #[test]

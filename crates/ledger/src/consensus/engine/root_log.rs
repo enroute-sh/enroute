@@ -2,7 +2,7 @@
 //! waiting on it, how it recovers, and how each round collects, applies
 //! and compacts it. The root is the one log that elects its own leader,
 //! so it is the one raft-rs runs; the repository logs are
-//! [`super::super::shardlog`]'s.
+//! [`enroute_shardlog`]'s.
 
 use enroute_shared::version;
 
@@ -89,6 +89,12 @@ pub(super) fn recover_root(
             supported(&dir)?;
             meta.conf = dir.conf();
             meta.append(entries.iter().map(|e| (e.index, e.term)));
+            let mut batch = LogBatch::default();
+            let start = meta.snapshot.get_metadata().index;
+            crate::logdb::drop_before_start(db, ROOT, start, &mut batch);
+            if !batch.is_empty() {
+                db.write(&mut batch, true)?;
+            }
             let applied = dir.meta.applied_index;
             anyhow::ensure!(
                 applied >= meta.snapshot.get_metadata().index,

@@ -8,13 +8,16 @@ use enroute_api::api::v1alpha1::{
     CreateRepositoryRequest, CreateRepositoryResponse, DeleteRepositoryRequest,
     DeleteRepositoryResponse, GetRepositoryRequest, GetRepositoryResponse, ListRepositoriesRequest,
     ListRepositoriesResponse, ObjectFormat as WireObjectFormat, Repository,
+    SetDefaultBranchRequest, SetDefaultBranchResponse,
 };
 use enroute_api::common::v1alpha1::RepoKey as WireRepoKey;
+use enroute_shared::state::Commit;
 
 use crate::compute::RepoInfo;
 use crate::contract::repo_key::{self, RepoKey};
 use crate::contract::wire::{parse_repo, wire_system_time};
 use crate::git::oid::ObjectFormat;
+use crate::git::refname;
 use crate::query::{self, page_limit};
 
 use super::{Api, internal};
@@ -93,6 +96,42 @@ impl RepositoryService for Api {
             .map_err(query::Error::from)?
             .ok_or(query::Error::NotFound)?;
         Ok(Response::new(GetRepositoryResponse {
+            repository: Some(described(info)),
+        }))
+    }
+
+    #[tracing::instrument(name = "enroute::grpc::set_default_branch", skip(self, request))]
+    async fn set_default_branch(
+        &self,
+        request: Request<SetDefaultBranchRequest>,
+    ) -> Result<Response<SetDefaultBranchResponse>, Status> {
+        let request = request.into_inner();
+        let branch = request.default_branch;
+        if !refname::valid_branch(&branch) {
+            return Err(Status::invalid_argument(format!(
+                "default_branch must be a branch under refs/heads/: {branch:?}"
+            )));
+        }
+        let (key, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let commit = Commit {
+            set_head: branch,
+            ..Commit::default()
+        };
+        let committed = self
+            .compute
+            .commit(key.as_str(), snap.meta.epoch, None, commit)
+            .await
+            .map_err(query::Error::from)?;
+        if let Some(why) = committed.outcome.error {
+            return Err(Status::failed_precondition(why));
+        }
+        let info = self
+            .compute
+            .get_repo(key.as_str())
+            .await
+            .map_err(query::Error::from)?
+            .ok_or(query::Error::NotFound)?;
+        Ok(Response::new(SetDefaultBranchResponse {
             repository: Some(described(info)),
         }))
     }

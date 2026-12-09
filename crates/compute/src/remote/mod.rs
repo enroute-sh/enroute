@@ -33,7 +33,7 @@ use self::advertise::Advertisement;
 use self::commands::{Command, Step, plan};
 use self::endpoint::Endpoint;
 pub use self::endpoint::Reach;
-pub(crate) use self::fetch::{FetchRequest, Fetched};
+pub(crate) use self::fetch::{FetchRef, FetchRequest, Fetched, Wanted};
 
 /// The largest advertisement this reads, and the largest report.
 ///
@@ -66,6 +66,9 @@ pub struct Remote {
     /// Sent with every request rather than after a challenge: a git host
     /// answers an unauthenticated push with a 401 and nothing else.
     pub credentials: Option<Credentials>,
+    /// Overrides DNS resolution for `url`'s host: the only addresses to dial.
+    /// Set, they take the place of the deployment's [`Reach`].
+    pub address_overrides: Vec<std::net::IpAddr>,
 }
 
 /// What a remote takes as proof.
@@ -182,6 +185,17 @@ pub enum Error {
     Storage(#[from] anyhow::Error),
 }
 
+/// How every client to a remote is built: what differs is only which
+/// addresses it may resolve a name to.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        // A redirect is refused rather than followed: it is a URL the caller
+        // did not name, and their credentials are on the request.
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(AGENT)
+}
+
 /// The pkt-lines in what the remote answered.
 ///
 /// Framing this side could not read is the remote's answer being wrong,
@@ -213,12 +227,7 @@ impl Client {
     /// Returns an error if the HTTP client cannot be built, which is the TLS
     /// backend failing to start.
     pub fn new(reach: Reach) -> Result<Self, Error> {
-        let mut http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            // A redirect is refused rather than followed: it is a URL the
-            // caller did not name, and their credentials are on the request.
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(AGENT);
+        let mut http = http_client();
         if !reach.private {
             http = http.dns_resolver(Arc::new(endpoint::PublicOnly));
         }
@@ -253,7 +262,7 @@ impl Client {
             return Err(Error::Request("a push names no refs".into()));
         }
         let credentials = request.remote.credentials.as_ref();
-        let endpoint = Endpoint::parse(&request.remote.url, self.reach)?;
+        let endpoint = self.endpoint(&request.remote)?;
         tracing::Span::current().record("remote", tracing::field::display(endpoint.url()));
         let format = snap.format();
         let advertisement = self.discover(&endpoint, credentials, format).await?;
@@ -301,6 +310,15 @@ impl Client {
         Ok(reported(steps, &report))
     }
 
+    /// Where `remote` is, and the client that may dial it.
+    fn endpoint(&self, remote: &Remote) -> Result<Endpoint, Error> {
+        if remote.address_overrides.is_empty() {
+            Endpoint::parse(&remote.url, self.reach, self.http.clone())
+        } else {
+            Endpoint::pinned(&remote.url, &remote.address_overrides)
+        }
+    }
+
     /// Read what the remote holds.
     async fn discover(
         &self,
@@ -308,7 +326,7 @@ impl Client {
         credentials: Option<&Credentials>,
         format: ObjectFormat,
     ) -> Result<Advertisement, Error> {
-        let response = authorize(self.http.get(endpoint.advertisement()?), credentials)
+        let response = authorize(endpoint.http.get(endpoint.advertisement()?), credentials)
             .header(ACCEPT, "application/x-git-receive-pack-advertisement")
             .timeout(DISCOVERY_TIMEOUT)
             .send()
@@ -360,7 +378,7 @@ impl Client {
             reqwest::Body::wrap_stream(head.chain(pack))
         };
 
-        let response = authorize(self.http.post(endpoint.receive_pack()?), credentials)
+        let response = authorize(endpoint.http.post(endpoint.receive_pack()?), credentials)
             .header(CONTENT_TYPE, "application/x-git-receive-pack-request")
             .header(ACCEPT, "application/x-git-receive-pack-result")
             .timeout(PUSH_TIMEOUT)

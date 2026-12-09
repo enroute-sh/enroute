@@ -146,7 +146,7 @@ async fn handle(
         Ok(grant) => grant,
         Err(denial) => return denied(path, denial),
     };
-    let t0 = std::time::Instant::now();
+    let t0 = tokio::time::Instant::now();
     let (res, kind) = match service {
         "info/refs" => (info_refs(&node, &grant, query, &headers).await, "info_refs"),
         "git-upload-pack" => (

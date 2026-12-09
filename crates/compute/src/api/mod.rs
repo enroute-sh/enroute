@@ -65,9 +65,10 @@ impl Api {
 impl From<query::Error> for Status {
     fn from(error: query::Error) -> Self {
         match error {
-            query::Error::NotFound | query::Error::Missing(_) => {
-                Status::not_found(error.to_string())
-            }
+            query::Error::NotFound
+            | query::Error::Missing(_)
+            | query::Error::NoPath(_)
+            | query::Error::NoRevision(_) => Status::not_found(error.to_string()),
             query::Error::WrongKind { .. } | query::Error::Invalid(_) => {
                 Status::invalid_argument(error.to_string())
             }

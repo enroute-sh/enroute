@@ -88,7 +88,14 @@ fn main() -> Result<()> {
     // with transparent huge pages the kernel zeroes each region again, which
     // costs pushes and cold clones much of their CPU.
     #[cfg(target_os = "linux")]
-    rustix::thread::disable_transparent_huge_pages(true)?;
+    if let Err(error) = rustix::thread::disable_transparent_huge_pages(true) {
+        // Some sandboxes and emulators, such as qemu-user, refuse the call.
+        // Logging is not set up yet, so the warning goes straight to stderr.
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "warning: cannot disable transparent huge pages ({error})"
+        ));
+    }
     let command = cli::dotenv::with_defaults(Cli::command(), std::path::Path::new("."));
     let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|error| error.exit());
     tokio::runtime::Builder::new_multi_thread()

@@ -80,12 +80,12 @@ Add each hook to `enabled` when your app answers it. See
 Copy the proto files of the release that you run, so that your code builds
 against the contract that `enroute` serves. `enroute --version` prints the
 release. Each release is a tag of the source repository on GitHub, so take
-the files from its archive. For release `0.4.1`:
+the files from its archive. For release `0.4.2`:
 
 ```sh
-curl -fsSL https://github.com/enroute-sh/enroute/archive/refs/tags/v0.4.1.tar.gz | tar -xz
-mkdir -p proto && cp -R enroute-0.4.1/proto/enroute proto/
-rm -rf enroute-0.4.1
+curl -fsSL https://github.com/enroute-sh/enroute/archive/refs/tags/v0.4.2.tar.gz | tar -xz
+mkdir -p proto && cp -R enroute-0.4.2/proto/enroute proto/
+rm -rf enroute-0.4.2
 ```
 
 The image carries the same files at `/usr/share/enroute/proto`. If you built

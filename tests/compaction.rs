@@ -16,8 +16,9 @@ use enroute_compute::testing::settled;
 
 /// Compaction merges flushed layers, and every kind of fetch stays correct
 /// on them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn merged_layers_stay_correct() {
+    let _clock = common::fast_forward(10);
     let server = Server::start_with(|c| {
         c.compute.merge_factor = 2;
         c.compute.flush_interval = Duration::from_millis(200);
@@ -142,8 +143,9 @@ async fn becomes_pending(
 /// settles it, and again once its layers change.
 ///
 /// The merge policy is the compute's alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn settled_repositories_are_pending_again_when_their_layers_change() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let mut config =
         enroute::node::Config::local(root.path().join("data"), common::local_store(root.path()));

@@ -161,4 +161,6 @@ desired-state job does anyway.
   problem, and the same answer of reconciling against state.
 - [deploy-keys.md](deploy-keys.md): credentials in the other direction, for
   something reading from here.
+- [importing.md](importing.md): refs in the other direction, fetched from
+  another host under names of the application's own.
 - [../recipes.md](../recipes.md): the rules every recipe here takes as read.

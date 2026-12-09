@@ -16,7 +16,7 @@ use crate::git::oid::{ObjectFormat, Oid};
 use crate::meta::Map;
 use crate::protocol::pktline::{self, Pkt};
 use crate::protocol::receive_pack::PushCommand;
-use crate::protocol::{AGENT, parse_format, same_format};
+use crate::protocol::{AGENT, oid_prefix, parse_format, same_format};
 use crate::repo::view::Snapshot;
 
 use super::advertise::ref_line;
@@ -38,13 +38,54 @@ const MAX_REFS: usize = 64 << 20;
 const FETCH_TIMEOUT: Duration = Duration::from_hours(1);
 
 /// What a fetch asks for.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct FetchRequest {
     /// Where it comes from.
     pub(crate) remote: Remote,
-    /// The ref name prefixes this repository matches the remote under.
-    pub(crate) prefixes: Vec<String>,
+    /// What it brings, and the refs it sets here.
+    pub(crate) wanted: Wanted,
 }
+
+/// What a fetch brings, and the refs it sets here.
+#[derive(Debug, Clone)]
+pub(crate) enum Wanted {
+    /// Make the refs under these prefixes match the remote's.
+    Prefixes(Vec<String>),
+    /// Set these refs here to objects fetched by id.
+    Refs(Vec<FetchRef>),
+}
+
+/// One ref here, set to an object the remote is asked for by id.
+#[derive(Debug, Clone)]
+pub(crate) struct FetchRef {
+    pub(crate) refname: String,
+    /// What to set it to; `None` deletes it.
+    pub(crate) object: Option<Oid>,
+    /// What it holds now; `None`: it must not exist.
+    pub(crate) expected: Option<Oid>,
+}
+
+/// One ref a remote lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteRef {
+    pub(crate) name: String,
+    pub(crate) oid: Oid,
+    /// For an annotated tag, what it tags.
+    pub(crate) peeled: Option<Oid>,
+}
+
+/// What a remote holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RemoteRefs {
+    /// Without `HEAD`.
+    pub(crate) refs: Vec<RemoteRef>,
+    /// The ref `HEAD` points at, unless it is detached or missing.
+    pub(crate) head: Option<String>,
+}
+
+/// The prefixes whose tips a fetch of named refs offers as `have`s: what a
+/// fork, or an earlier copy, most likely shares with the remote.
+const SHARED: [&str; 2] = ["refs/heads/", "refs/tags/"];
 
 /// A fetch's result before it lands: the changes, and the pack carrying the
 /// objects they need.
@@ -97,26 +138,70 @@ impl Failure {
 type Capabilities = BTreeMap<String, String>;
 
 impl Client {
-    /// Read the remote's refs under `request.prefixes`, and start the pack
-    /// carrying what `snap` lacks.
+    /// The remote's refs under `prefixes` (every ref when there are none),
+    /// and where its `HEAD` points.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request names no prefix, or if the remote
-    /// cannot be reached or dialed, or does not answer git v2.
+    /// Returns an error if the remote cannot be reached or dialed, or does
+    /// not answer git v2.
+    #[tracing::instrument(
+        name = "enroute::remote::list_refs",
+        skip(self, remote),
+        fields(remote = tracing::field::Empty)
+    )]
+    pub(crate) async fn list_refs(
+        &self,
+        remote: &Remote,
+        prefixes: &[String],
+    ) -> Result<RemoteRefs, Error> {
+        check_under_refs(prefixes)?;
+        let credentials = remote.credentials.as_ref();
+        let endpoint = self.endpoint(remote)?;
+        tracing::Span::current().record("remote", tracing::field::display(endpoint.url()));
+        let capabilities = self.capabilities(&endpoint, credentials).await?;
+        if !capabilities.contains_key("ls-refs") {
+            return Err(Error::Unsupported("ls-refs".into()));
+        }
+        let format = remote_format(&capabilities)?;
+        let mut arguments = vec!["symrefs".to_owned(), "peel".to_owned()];
+        // `HEAD` is asked for by name, or a server that honors the prefixes
+        // leaves it out.
+        if !prefixes.is_empty() {
+            for prefix in prefixes.iter().map(String::as_str).chain(["HEAD"]) {
+                arguments.push(format!("ref-prefix {prefix}"));
+            }
+        }
+        let listed = self
+            .ls_refs(&endpoint, credentials, format, &arguments)
+            .await?;
+        Ok(RemoteRefs {
+            refs: by_name(prefixes, listed.refs)?.into_values().collect(),
+            head: listed.head,
+        })
+    }
+
+    /// Work out the ref changes `request` asks for, against the remote's refs
+    /// for prefixes, and start the pack carrying what `snap` lacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request names no prefix, a prefix outside
+    /// `refs/`, a ref twice, or a delete with no expected object, or if the
+    /// remote cannot be reached or dialed, or does not answer git v2.
     #[tracing::instrument(
         name = "enroute::remote::fetch",
         skip(self, snap, request),
-        fields(prefixes = request.prefixes.len(), remote = tracing::field::Empty)
+        fields(remote = tracing::field::Empty)
     )]
     pub(crate) async fn fetch(
         &self,
         snap: &Arc<Snapshot>,
         request: &FetchRequest,
     ) -> Result<Fetched, Error> {
-        check_prefixes(&request.prefixes)?;
+        check_wanted(&request.wanted)?;
         let credentials = request.remote.credentials.as_ref();
-        let endpoint = Endpoint::parse(&request.remote.url, self.reach)?;
+        let endpoint = self.endpoint(&request.remote)?;
         tracing::Span::current().record("remote", tracing::field::display(endpoint.url()));
 
         let capabilities = self.capabilities(&endpoint, credentials).await?;
@@ -127,11 +212,40 @@ impl Client {
         }
         let local = snap.format();
         let format = object_format(&capabilities, local)?;
-        let remote = self
-            .ls_refs(&endpoint, credentials, format, &request.prefixes)
-            .await?;
-
-        let changes = plan(local, &request.prefixes, &snap.meta.refs, &remote);
+        // With the changes, the prefixes of the tips this repository most
+        // likely shares with the remote: every other one costs the remote a
+        // walk.
+        let (changes, shared) = match &request.wanted {
+            Wanted::Prefixes(prefixes) => {
+                let arguments: Vec<String> = prefixes
+                    .iter()
+                    .map(|prefix| format!("ref-prefix {prefix}"))
+                    .collect();
+                let listed = self
+                    .ls_refs(&endpoint, credentials, format, &arguments)
+                    .await?;
+                let remote = by_name(prefixes, listed.refs)?
+                    .into_iter()
+                    .map(|(name, listed)| (name, listed.oid))
+                    .collect();
+                (
+                    plan(local, prefixes, &snap.meta.refs, &remote),
+                    prefixes.clone(),
+                )
+            }
+            Wanted::Refs(refs) => {
+                let changes = refs
+                    .iter()
+                    .filter(|r| r.object != r.expected)
+                    .map(|r| PushCommand {
+                        name: r.refname.clone(),
+                        old: r.expected.unwrap_or(local.zero()),
+                        new: r.object.unwrap_or(local.zero()),
+                    })
+                    .collect();
+                (changes, SHARED.map(String::from).to_vec())
+            }
+        };
         let wants: BTreeSet<Oid> = changes
             .iter()
             .map(|change| change.new)
@@ -144,17 +258,18 @@ impl Client {
                 failure: Failure::default(),
             });
         }
-        // Only tips under the prefixes: they are what this repository shares
-        // with the remote, and every other one costs the remote a walk.
         let haves: BTreeSet<Oid> = snap
             .meta
             .refs
             .iter()
-            .filter(|&(name, _)| under(&request.prefixes, name))
+            .filter(|&(name, _)| under(&shared, name))
             .map(|(_, &oid)| oid)
+            // And what each changed ref holds here, wherever it is named.
+            .chain(changes.iter().map(|change| change.old))
+            .filter(|old| !old.is_zero() && snap.lookup(old).is_some())
             .collect();
         let body = fetch_request(format, &wants, &haves)?;
-        let response = command(&self.http, &endpoint, credentials)?
+        let response = command(&endpoint, credentials)?
             .timeout(FETCH_TIMEOUT)
             .body(body)
             .send()
@@ -175,7 +290,7 @@ impl Client {
         credentials: Option<&Credentials>,
     ) -> Result<Capabilities, Error> {
         let response = authorize(
-            self.http.get(endpoint.upload_pack_capabilities()?),
+            endpoint.http.get(endpoint.upload_pack_capabilities()?),
             credentials,
         )
         .header(ACCEPT, "application/x-git-upload-pack-advertisement")
@@ -190,28 +305,50 @@ impl Client {
         parse_capabilities(&body)
     }
 
-    /// The remote's refs under `prefixes`.
+    /// The remote's answer to `ls-refs` with `arguments`.
     async fn ls_refs(
         &self,
         endpoint: &Endpoint,
         credentials: Option<&Credentials>,
         format: Option<ObjectFormat>,
-        prefixes: &[String],
-    ) -> Result<BTreeMap<String, Oid>, Error> {
-        let mut arguments = Vec::new();
-        for prefix in prefixes {
-            line(&mut arguments, &format!("ref-prefix {prefix}"))?;
+        arguments: &[String],
+    ) -> Result<RemoteRefs, Error> {
+        let mut encoded = Vec::new();
+        for argument in arguments {
+            line(&mut encoded, argument)?;
         }
-        let body = request("ls-refs", format, &arguments)?;
-        let response = command(&self.http, endpoint, credentials)?
+        let body = request("ls-refs", format, &encoded)?;
+        let response = command(endpoint, credentials)?
             .timeout(super::DISCOVERY_TIMEOUT)
             .body(body)
             .send()
             .await?;
         check_status(&response)?;
         let body = read_capped(response, MAX_REFS).await?;
-        parse_refs(format.unwrap_or_default(), &body, prefixes)
+        parse_listing(format.unwrap_or_default(), &body)
     }
+}
+
+/// Refuse what cannot land as asked.
+fn check_wanted(wanted: &Wanted) -> Result<(), Error> {
+    let refs = match wanted {
+        Wanted::Prefixes(prefixes) => return check_prefixes(prefixes),
+        Wanted::Refs(refs) => refs,
+    };
+    let mut names = BTreeSet::new();
+    for r in refs {
+        if !names.insert(r.refname.as_str()) {
+            return Err(Error::Request(format!("a fetch names {} twice", r.refname)));
+        }
+        // As in a push, no change deletes a ref it has not seen.
+        if r.object.is_none() && r.expected.is_none() {
+            return Err(Error::Request(format!(
+                "deleting {} needs the object it is expected to hold",
+                r.refname
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse prefixes that are not under `refs/`.
@@ -222,6 +359,12 @@ fn check_prefixes(prefixes: &[String]) -> Result<(), Error> {
     if prefixes.is_empty() {
         return Err(Error::Request("a fetch names no ref prefix".into()));
     }
+    check_under_refs(prefixes)
+}
+
+/// Refuse a prefix that is not under `refs/`, which a listing refuses too,
+/// so that one spelling is right for both.
+fn check_under_refs(prefixes: &[String]) -> Result<(), Error> {
     match prefixes.iter().find(|prefix| !prefix.starts_with("refs/")) {
         Some(prefix) => Err(Error::Request(format!(
             "the ref prefix {prefix:?} is not under refs/"
@@ -231,31 +374,34 @@ fn check_prefixes(prefixes: &[String]) -> Result<(), Error> {
 }
 
 /// The `object-format` to name in each command, if the remote names one.
-/// A remote that names none speaks SHA-1, as git assumes; one whose format
-/// is not the repository's, `local`, is refused: its objects would have
-/// other names here.
+/// A remote that names none speaks SHA-1, as git assumes.
+fn remote_format(capabilities: &Capabilities) -> Result<Option<ObjectFormat>, Error> {
+    capabilities
+        .get("object-format")
+        .map(|name| parse_format(name))
+        .transpose()
+        .map_err(|refusal| Error::Unsupported(refusal.to_string()))
+}
+
+/// [`remote_format`], refused when it is not the repository's, `local`: the
+/// remote's objects would have other names here.
 fn object_format(
     capabilities: &Capabilities,
     local: ObjectFormat,
 ) -> Result<Option<ObjectFormat>, Error> {
-    let named = capabilities.get("object-format").map(String::as_str);
-    named
-        .map(parse_format)
-        .transpose()
-        .and_then(|remote| {
-            same_format(remote.unwrap_or_default(), local)?;
-            Ok(remote)
-        })
-        .map_err(|refusal| Error::Unsupported(refusal.to_string()))
+    let remote = remote_format(capabilities)?;
+    same_format(remote.unwrap_or_default(), local)
+        .map_err(|refusal| Error::Unsupported(refusal.to_string()))?;
+    Ok(remote)
 }
 
 /// A POST of one v2 command.
 fn command(
-    http: &reqwest::Client,
     endpoint: &Endpoint,
     credentials: Option<&Credentials>,
 ) -> Result<RequestBuilder, Error> {
-    Ok(authorize(http.post(endpoint.upload_pack()?), credentials)
+    let post = endpoint.http.post(endpoint.upload_pack()?);
+    Ok(authorize(post, credentials)
         .header(CONTENT_TYPE, "application/x-git-upload-pack-request")
         .header(ACCEPT, "application/x-git-upload-pack-result")
         .header(GIT_PROTOCOL, "version=2"))
@@ -349,39 +495,69 @@ fn fetch_request(
 }
 
 /// Read an `ls-refs` answer: `<oid> <name>` lines, each perhaps with
-/// attributes after it, to a flush.
-///
-/// A ref outside `prefixes` is dropped: a server may treat `ref-prefix` as a
-/// hint, and this fetch changes nothing outside them.
-fn parse_refs(
-    format: ObjectFormat,
-    body: &[u8],
-    prefixes: &[String],
-) -> Result<BTreeMap<String, Oid>, Error> {
-    let mut refs = BTreeMap::new();
+/// `peeled:` and `symref-target:` attributes after it, to a flush. The refs
+/// come in the remote's order; `HEAD` gives only its target.
+fn parse_listing(format: ObjectFormat, body: &[u8]) -> Result<RemoteRefs, Error> {
+    let mut listed = RemoteRefs::default();
     for packet in packets(body) {
         let line = match packet? {
             Pkt::Data(line) => pktline::chomp(line),
-            Pkt::Flush => return Ok(refs),
+            Pkt::Flush => return Ok(listed),
             Pkt::Delim | Pkt::ResponseEnd => {
                 return Err(Error::Protocol("invalid packet in the ref listing".into()));
             }
         };
-        let (oid, name) = ref_line(format, line)
-            .ok_or_else(|| Error::Protocol(format!("not a ref listing line: {}", text(line))))?;
-        let name = name.split(|&byte| byte == b' ').next().unwrap_or_default();
-        let name = std::str::from_utf8(name)
+        let bad = || Error::Protocol(format!("not a ref listing line: {}", text(line)));
+        let (oid, rest) = ref_line(format, line).ok_or_else(bad)?;
+        let rest = std::str::from_utf8(rest)
             .map_err(|_utf8| Error::Protocol(format!("a ref name is not UTF-8: {}", text(line))))?;
-        if !under(prefixes, name) {
-            continue;
+        let mut words = rest.split(' ');
+        let name = words.next().unwrap_or_default().to_owned();
+        let (mut peeled, mut target) = (None, None);
+        for attribute in words {
+            if let Some(hex) = attribute.strip_prefix("peeled:") {
+                let exact = hex.len() == format.hex_len();
+                peeled = Some(
+                    exact
+                        .then(|| oid_prefix(format, hex.as_bytes()))
+                        .flatten()
+                        .ok_or_else(bad)?,
+                );
+            } else if let Some(to) = attribute.strip_prefix("symref-target:") {
+                target = Some(to.to_owned());
+            }
         }
-        if refs.insert(name.to_owned(), oid).is_some() {
-            return Err(Error::Protocol(format!("the remote lists {name} twice")));
+        if name == "HEAD" {
+            listed.head = target;
+        } else {
+            listed.refs.push(RemoteRef { name, oid, peeled });
         }
     }
     Err(Error::Protocol(
         "the remote's ref listing ended before its flush".into(),
     ))
+}
+
+/// The listed refs under `prefixes` (all of them when there are none), by
+/// name.
+///
+/// A ref outside them is dropped: a server may treat `ref-prefix` as a hint,
+/// and a fetch changes nothing outside them.
+fn by_name(
+    prefixes: &[String],
+    listed: Vec<RemoteRef>,
+) -> Result<BTreeMap<String, RemoteRef>, Error> {
+    let mut refs = BTreeMap::new();
+    for listed in listed {
+        if !prefixes.is_empty() && !under(prefixes, &listed.name) {
+            continue;
+        }
+        let name = listed.name.clone();
+        if refs.insert(name.clone(), listed).is_some() {
+            return Err(Error::Protocol(format!("the remote lists {name} twice")));
+        }
+    }
+    Ok(refs)
 }
 
 fn under(prefixes: &[String], name: &str) -> bool {
@@ -462,6 +638,14 @@ async fn next_piece(
             continue;
         };
         match (*in_pack, packet) {
+            // Git's error packet, such as a `want` it will not serve. Within
+            // the pack no data line starts so: its first byte is the band.
+            (_, Packet::Data(line)) if line.starts_with(b"ERR ") => {
+                return Err(Error::Remote(format!(
+                    "the remote refused the fetch: {}",
+                    text(&line.slice(4..))
+                )));
+            }
             (false, Packet::Data(line)) if pktline::chomp(&line) == b"packfile" => {
                 *in_pack = true;
             }
@@ -589,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_refs_under_the_prefixes_and_drops_their_attributes() {
+    fn reads_refs_under_the_prefixes_with_tags_peeled() {
         let body = packets_of(&[
             format!("{} refs/heads/main\n", oid('a')).as_bytes(),
             format!("{} refs/tags/v1 peeled:{}\n", oid('b'), oid('c')).as_bytes(),
@@ -598,10 +782,12 @@ mod tests {
         ]);
         let prefixes = vec!["refs/heads/".to_owned(), "refs/tags/".to_owned()];
 
-        let refs = parse_refs(ObjectFormat::Sha1, &body, &prefixes).expect("read");
+        let listed = parse_listing(ObjectFormat::Sha1, &body).expect("read");
+        let refs = by_name(&prefixes, listed.refs).expect("once each");
 
-        assert_eq!(refs.get("refs/heads/main"), Some(&oid('a')));
-        assert_eq!(refs.get("refs/tags/v1"), Some(&oid('b')));
+        let oids = |name| refs.get(name).map(|r| (r.oid, r.peeled));
+        assert_eq!(oids("refs/heads/main"), Some((oid('a'), None)));
+        assert_eq!(oids("refs/tags/v1"), Some((oid('b'), Some(oid('c')))));
         assert_eq!(refs.len(), 2);
     }
 
@@ -610,7 +796,7 @@ mod tests {
     #[test]
     fn a_ref_listing_without_its_flush_is_refused() {
         let body = packets_of(&[format!("{} refs/heads/main\n", oid('a')).as_bytes()]);
-        parse_refs(ObjectFormat::Sha1, &body, &["refs/".to_owned()]).unwrap_err();
+        parse_listing(ObjectFormat::Sha1, &body).unwrap_err();
     }
 
     #[test]

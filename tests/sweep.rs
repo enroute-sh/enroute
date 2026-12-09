@@ -111,8 +111,9 @@ async fn stale_publishes_are_republished() {
 ///
 /// Replaced layers and uncommitted publishes go once out of the window and
 /// past the retention.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn the_sweep_deletes_only_unnamed_files() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let mut c = config(root.path());
     c.compute.merge_factor = 2;

@@ -30,36 +30,10 @@ fn apply(mut updates: Updates) -> Arc<Mutex<RepoMeta>> {
     meta
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_tracks_the_log() {
-    let server = Server::start().await;
-    let git = Git::new();
-    let src = git.init("src").await;
-    let url = server.repo_url("r");
-    push_commits(&git, &src, &url, 0, 2).await;
-
-    let ledger = server.node.ledger().unwrap().clone();
-    let meta = apply(roles::follow(&*ledger, "r").await.unwrap());
-    push_commits(&git, &src, &url, 2, 3).await;
-    let ours = || server.node.consensus().unwrap().repo_meta("r").unwrap();
-    assert!(
-        wait_until(|| *meta.lock() == ours(), 10).await,
-        "{:?} vs {:?}",
-        meta.lock().version,
-        ours().version
-    );
-    assert_eq!(meta.lock().refs, ours().refs);
-
-    // A read barrier reports the version a follower must reach.
-    assert_eq!(
-        roles::read_barrier(&*ledger, "r").await.unwrap(),
-        ours().version
-    );
-}
-
 /// Any ledger node hosting the log serves subscriptions, sequencer or not.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn followers_of_any_ledger_node_agree() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let servers = cluster(root.path(), &local_store(root.path()), 3, |_, _| {}).await;
     let git = Git::new();
@@ -96,6 +70,17 @@ async fn followers_of_any_ledger_node_agree() {
     // The sequencer's current state (a flush may still move it on).
     let target = || sequencer.node.consensus().unwrap().repo_meta("r").unwrap();
     assert!(wait_until(|| states.iter().all(|m| *m.lock() == target()), 10).await);
+
+    // A read barrier reports the version a follower must reach: at least the
+    // one the followers reached, at most the sequencer's now.
+    let reached = states[0].lock().version;
+    let barrier = roles::read_barrier(&**sequencer.node.ledger().unwrap(), "r")
+        .await
+        .unwrap();
+    assert!(
+        reached <= barrier && barrier <= target().version,
+        "read barrier {barrier}, followers at {reached}"
+    );
 }
 
 /// Many more follows than a connection's HTTP/2 stream limit (hyper's

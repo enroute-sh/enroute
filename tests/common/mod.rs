@@ -303,6 +303,7 @@ impl Api {
             .get_object(api::GetObjectRequest {
                 repo: Some(key(repo)),
                 object_id: Some(ObjectId { hex: hex.into() }),
+                ..api::GetObjectRequest::default()
             })
             .await?
             .into_inner();
@@ -344,6 +345,7 @@ impl Api {
             .list_tree(api::ListTreeRequest {
                 repo: Some(key(repo)),
                 object_id: Some(ObjectId { hex: tip }),
+                ..api::ListTreeRequest::default()
             })
             .await?
             .into_inner();
@@ -555,6 +557,43 @@ pub(crate) fn store_uri(root: &Path) -> String {
 pub(crate) fn own_copies(mut config: Config) -> Config {
     config.store = Store::new(config.store.inner().clone());
     config
+}
+
+/// Run a paused clock at `speed` times real time until the guard drops.
+///
+/// Auto-advance stops while a git command runs in `spawn_blocking`, and the
+/// nodes need their timers to answer it.
+pub(crate) fn fast_forward(speed: u32) -> FastForward {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    // A blocking task in flight turns auto-advance off.
+    let hold = tokio::task::spawn_blocking(move || while stopped.recv().is_ok() {});
+    let real = Duration::from_millis(1);
+    let ticker = tokio::spawn(async move {
+        loop {
+            #[expect(clippy::disallowed_methods, reason = "the pace of real time")]
+            tokio::task::spawn_blocking(move || std::thread::sleep(real))
+                .await
+                .unwrap();
+            tokio::time::advance(real * speed).await;
+        }
+    });
+    FastForward {
+        _stop: stop,
+        _hold: hold,
+        ticker,
+    }
+}
+
+pub(crate) struct FastForward {
+    _stop: std::sync::mpsc::Sender<()>,
+    _hold: tokio::task::JoinHandle<()>,
+    ticker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FastForward {
+    fn drop(&mut self) {
+        self.ticker.abort();
+    }
 }
 
 /// Poll `f` for up to `secs` seconds; whether it became true.

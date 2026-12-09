@@ -30,14 +30,30 @@ service RepositoryService {
   // The key is free again as soon as this returns, and creating with it makes
   // a new and empty repository rather than reviving the old one.
   rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
+  // Point `HEAD` at another branch, which must exist: a branch that does not
+  // is FAILED_PRECONDITION, and a name outside `refs/heads/` is
+  // INVALID_ARGUMENT. Setting the branch `HEAD` already names succeeds and
+  // changes nothing.
+  rpc SetDefaultBranch(SetDefaultBranchRequest) returns (SetDefaultBranchResponse);
+}
+
+message SetDefaultBranchRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  // The full name, as `Repository.default_branch` has it: `refs/heads/trunk`.
+  string default_branch = 2;
+}
+
+message SetDefaultBranchResponse {
+  Repository repository = 1;
 }
 
 // ── the repository ───────────────────────────────────────────────────────
 
 message Repository {
   common.v1alpha1.RepoKey repo = 1;
-  // Where `HEAD` points. Set at creation and never changed here — moving it
-  // is a ref update like any other.
+  // Where `HEAD` points: set at creation, and moved by `SetDefaultBranch`.
+  // It stays on that branch while the branch is unborn and after it is
+  // deleted.
   string default_branch = 2;
   // Unset until something has been pushed. Present so a caller can build a
   // repository listing without walking refs for a timestamp.

@@ -4,3 +4,13 @@ allow-expect-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
+
+# Tokio's clock, so that tests can pause and fast-forward it. It reads the
+# system clock unless a test pauses it.
+disallowed-types = [
+    { path = "std::time::Instant", reason = "use tokio::time::Instant, which a paused test clock moves" },
+]
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "use tokio::time::sleep, which a paused test clock moves" },
+    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "wait on a Tokio channel and timer, which a paused test clock moves" },
+]

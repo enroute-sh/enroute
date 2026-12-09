@@ -46,6 +46,10 @@ Enroute is a `0.x` release with the following current limits.
 - `visible_refs` hides ref names, not objects.
 - Reads are bounded: 100 repositories or commits per page and 50,000 tree or
   diff entries.
+- `ListCommits` with `path` has no index of the paths each commit changed. A
+  page walks up to 100,000 commits, so the history of a path that rarely
+  changes costs a walk of the whole first-parent history. See
+  [`ListCommits`](the-contract.md#listcommits).
 - `ListRepositories` compares a `prefix` byte for byte and returns keys in byte
   order.
 - `updated_at` in `ListRefs` comes from the clock of the node that proposed the

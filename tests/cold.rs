@@ -17,20 +17,22 @@ use enroute::node::Config;
 ///
 /// A synchronous read of bytes that are not local fails, so each operation
 /// that succeeds shows its path loads what it reads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn cold_node_never_waits_on_the_object_store() {
+    let _clock = common::fast_forward(10);
     // A budget that never evicts: chunks are loaded only as they are read.
     cold_node(1 << 30).await;
 }
 
 /// The same within a disk budget far smaller than the repository: chunks
 /// are evicted while every operation runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "release builds ignore ENROUTE_TIER_CHUNK, so each layer here is one chunk that holds its pinned tables and nothing can be evicted"
 )]
 async fn cold_node_within_a_small_disk_budget() {
+    let _clock = common::fast_forward(10);
     cold_node(48 << 10).await;
 }
 

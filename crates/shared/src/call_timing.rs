@@ -37,7 +37,11 @@ pub fn sent<T>(req: &Request<T>) -> Option<i64> {
 
 /// Stamp an answer to a request sent at `sent` (if it was stamped),
 /// handled from `start`.
-pub fn stamp<T>(mut res: Response<T>, sent: Option<i64>, start: std::time::Instant) -> Response<T> {
+pub fn stamp<T>(
+    mut res: Response<T>,
+    sent: Option<i64>,
+    start: tokio::time::Instant,
+) -> Response<T> {
     let Some(sent) = sent else { return res };
     let handler = i64::try_from(start.elapsed().as_micros()).unwrap_or(i64::MAX);
     let now = unix_us();
@@ -56,7 +60,7 @@ pub fn stamp<T>(mut res: Response<T>, sent: Option<i64>, start: std::time::Insta
 
 /// Log where the time of a call sent at `t0` went (`enroute::ledger_call`,
 /// debug): to the ledger's handler, in it, and back.
-pub fn log<T>(call: &str, res: &Result<Response<T>, tonic::Status>, t0: std::time::Instant) {
+pub fn log<T>(call: &str, res: &Result<Response<T>, tonic::Status>, t0: tokio::time::Instant) {
     let Ok(r) = res else { return };
     let m = r.metadata();
     if let (Some(to), Some(handler), Some(done)) = (

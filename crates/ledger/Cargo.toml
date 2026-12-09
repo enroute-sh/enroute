@@ -19,6 +19,7 @@ ignored = ["tonic-prost"]
 
 [dependencies]
 enroute-shared.workspace = true
+enroute-shardlog.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -53,7 +54,6 @@ tracing.workspace = true
 raft-engine = { workspace = true, features = ["std_fs"] }
 
 [dev-dependencies]
-stateright.workspace = true
 tempfile.workspace = true
 
 [build-dependencies]

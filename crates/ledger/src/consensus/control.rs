@@ -19,14 +19,17 @@
 //! another took over: the log is looked at again.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use enroute_shardlog::{self as shardlog, Config, Limits, Request, Response};
 
 use crate::proto::{Appointment, Incarnation, Sealed, frame};
 
 use super::log_id;
 use super::repo::Msg;
 use super::root::{self, Directory};
-use super::shardlog::{self, Config, Limits, Request, Response};
 use super::transport::{Frame, frame as framed};
 
 /// How often each node pings every other member.

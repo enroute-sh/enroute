@@ -66,7 +66,8 @@ machinery per log (timers, votes, pre-vote, hibernation, leader balancing,
 membership changes one log at a time) is what made many logs expensive, and the
 root already decides everything else about a log.
 
-The protocol is the ledger's `consensus::shardlog` module. It is checked with Stateright over
+The protocol is the `enroute-shardlog` crate (`crates/shardlog`), which names
+no other Enroute crate. It is checked with Stateright over
 every interleaving of sequencers, appointments, reads, trims and faults within
 small bounds, and with random walks within larger ones, which the weekly soak
 workflow runs from new seeds each time. Most rules have a planted bug, planted from the model,

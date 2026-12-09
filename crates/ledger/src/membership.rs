@@ -5,9 +5,10 @@
 //! goes only to a node that can read the object store and holds the key
 //! it names.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
+use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
 use enroute_shared::auth;

@@ -26,8 +26,9 @@ fn config(data: &std::path::Path, store: &enroute::node::Store) -> Config {
 ///
 /// Its identity is its log store. Every repository comes back with its
 /// history, on the same replicas, and takes writes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_stopped_node_moves_with_its_disk() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let git = Git::new();
@@ -67,6 +68,8 @@ async fn a_stopped_node_moves_with_its_disk() {
 ///
 /// It joins as a new member; once the operator removes the old node, the
 /// repository's log moves to it, and has three replicas again.
+// Real time: on a fast clock, removal may reach the new node before it
+// has applied its membership (1 of 5 loaded runs failed even at 3x).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_node_that_lost_its_disk_is_replaced() {
     let root = tempfile::tempdir().unwrap();
@@ -133,8 +136,9 @@ async fn a_node_that_lost_its_disk_is_replaced() {
 
 /// A node away while a repository was deleted and created again drops the
 /// ended incarnation as its root log catches up, and hosts the new one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn a_node_away_during_a_delete_drops_the_ended_incarnation() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let mut servers = cluster(root.path(), &store, 3, |_, c| {
@@ -219,8 +223,9 @@ async fn write_own_refs(
 ///
 /// The removed node hands each log to another replica before its replica
 /// moves, so it learns the outcome of every proposal it appended.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn a_push_in_flight_when_its_sequencer_is_removed_is_not_refused() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let servers = cluster(root.path(), &store, 4, |_, c| {

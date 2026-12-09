@@ -267,7 +267,7 @@ impl States {
         name: &str,
         followed: bool,
     ) -> Result<Option<Arc<RepoState>>> {
-        let t0 = std::time::Instant::now();
+        let t0 = tokio::time::Instant::now();
         // A live subscription means an active log: the read needs only the
         // barrier (a round trip saved on every push's ref advertisement).
         let Some(mut meta) = self.follow_active(name).await? else {

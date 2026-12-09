@@ -99,9 +99,21 @@ jobs:
           echo "${HOME}/bin" >>"${GITHUB_PATH}"
           echo "${JAVA_HOME_21_X64}/bin" >>"${GITHUB_PATH}"
 
+      # Maven Central blocks some hosted runners' shared addresses, and each
+      # request from such a runner stalls until it times out.
+      - name: Use Google's mirror of Maven Central
+        run: |
+          mkdir -p "${HOME}/.lein"
+          cat >"${HOME}/.lein/profiles.clj" <<'EOF'
+          {:user {:mirrors {"central" {:name "central"
+                                       :url "https://maven-central.storage-download.googleapis.com/maven2/"}}}}
+          EOF
+
+      # As root, like the suite, so that they land in the repository it reads.
       - name: Fetch the Clojure dependencies
         working-directory: dev/jepsen
-        run: lein deps
+        timeout-minutes: 10
+        run: sudo -E env "PATH=${PATH}" "HOME=${HOME}" lein deps
 
       - name: Install Graphviz
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends graphviz
@@ -171,7 +183,7 @@ jobs:
         env:
           SHARDLOG_SIM_SECS: "300"
         run: >-
-          cargo test --release --locked -p enroute-ledger --test shardlog_model
+          cargo test --release --locked -p enroute-shardlog --test shardlog_model
           simulate_finds_planted_bugs -- --ignored --exact --nocapture
 
   walks:
@@ -185,7 +197,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - run: cargo test --release --locked -p enroute-ledger --test shardlog_model --no-run
+      - run: cargo test --release --locked -p enroute-shardlog --test shardlog_model --no-run
 
       # Each job starts from its own seed (each thread from the next ones),
       # printed with any violation so that it can be replayed. Every week's
@@ -195,7 +207,7 @@ jobs:
           SHARDLOG_SIM_SECS: ${{ inputs.walk || '1800' }}
           SHARDLOG_SIM_SEED: ${{ github.run_id }}0${{ matrix.shard }}
         run: >-
-          cargo test --release --locked -p enroute-ledger --test shardlog_model
+          cargo test --release --locked -p enroute-shardlog --test shardlog_model
           simulate -- --ignored --exact --nocapture 2>&1 | tee walk.log;
           exit "${PIPESTATUS[0]}"
 

@@ -15,7 +15,11 @@ service ObjectService {
   // One object's kind and size, then its bytes.
   rpc GetObject(GetObjectRequest) returns (stream GetObjectResponse);
 
-  // Every path under a commit's tree, recursively.
+  // Returns metadata for up to 10,000 objects without reading their contents.
+  rpc StatObjects(StatObjectsRequest) returns (StatObjectsResponse);
+
+  // The paths under a commit's tree: recursively, or one directory of it,
+  // a page at a time.
   rpc ListTree(ListTreeRequest) returns (stream ListTreeResponse);
 
   // What landed before a commit, newest first.
@@ -45,21 +49,100 @@ service ObjectService {
 
 message GetObjectRequest {
   common.v1alpha1.RepoKey repo = 1;
+  // Set this or `revision`, not both.
   common.v1alpha1.ObjectId object_id = 2;
+  Revision revision = 3;
+}
+
+// An object as git spells a revision: `main`, `v1.0^{}`, `HEAD~2:src`. Every
+// call here that takes an object id takes a revision beside it, and resolves
+// it on the snapshot it then reads, except `StatObjects`, which takes ids
+// only.
+//
+// A message rather than a bare string, as `ObjectId` is, so absence has one
+// spelling and a revision has one place to grow options.
+message Revision {
+  // A full object id, `HEAD`, or a ref, looked up in `git rev-parse`'s order
+  // (`X`, `refs/X`, `refs/tags/X`, `refs/heads/X`, `refs/remotes/X`,
+  // `refs/remotes/X/HEAD`), so a tag wins over a branch of the same name.
+  // Then any of `^`, `^N`, `~`, `~N`, `^{}` and
+  // `^{commit|tree|blob|tag|object}`, then an optional `:path`, spelled as
+  // `ListTreeRequest.path` is.
+  //
+  // Empty, abbreviated ids, reflogs, ranges and `:/text` are
+  // `InvalidArgument`. A ref, parent or path that is not there is `NotFound`.
+  string spec = 1;
+}
+
+// What a request's revision named, so a caller can pin later calls to it
+// and check which ref it was read from. Set only when the request named its
+// object by revision.
+message ResolvedRevision {
+  // What the revision names, before the call's own peeling: `main` is the
+  // commit, even to `ListTree`.
+  common.v1alpha1.ObjectId object_id = 1;
+  // The full name of the ref the revision started from, such as
+  // `refs/heads/main`. Empty when it started from an object id.
+  string refname = 2;
+}
+
+message StatObjectsRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  repeated common.v1alpha1.ObjectId object_ids = 2;
+}
+
+message StatObjectsResponse {
+  // One per requested id, in request order.
+  repeated StatObject objects = 1;
+}
+
+// What the index holds for one object, without its bytes.
+message StatObject {
+  // `OBJECT_KIND_UNSPECIFIED` when the repository does not hold the object.
+  ObjectKind kind = 1;
+  // The decoded size, as `ObjectHeader.size` reports it. Zero for a missing
+  // object.
+  uint64 size = 2;
 }
 
 message ListTreeRequest {
   common.v1alpha1.RepoKey repo = 1;
-  // A commit or a tree. A commit is resolved to its root tree, so a caller
-  // holding a branch tip needs no round trip to turn it into one.
+  // A commit or a tree, or an annotated tag of one. A commit is resolved to
+  // its root tree, so a caller holding a branch tip needs no round trip to
+  // turn it into one. Set this or `revision`, not both.
   common.v1alpha1.ObjectId object_id = 2;
+  // The directory to list, from the root of that tree: names joined by
+  // single slashes, with no leading or trailing slash and no `.` or `..`.
+  // Empty is the root. Paths in the answer still start at the root, so an
+  // entry names the same path whichever directory it was listed from. A path
+  // that is not there is `NotFound`; one that names a file, or is spelled
+  // otherwise, is `InvalidArgument`.
+  string path = 3;
+  // How many levels below `path` to list. Zero is all of them, which is the
+  // recursive walk; one is the directory itself, which is what a file
+  // browser draws.
+  uint32 depth = 4;
+  // List submodules as `OBJECT_KIND_COMMIT` entries naming the commit they
+  // pin. Off, they are left out, as a walk of what is stored here would.
+  bool submodules = 5;
+  // How many entries a page holds at most. Clamped to a server limit, and a
+  // zero asks for that limit.
+  uint32 limit = 6;
+  // Resume from a `ListTreeResponse.next_page_token`. Pass the same request
+  // with it. The token names the tree the first page listed, so later pages
+  // list it even after the revision moves, and `object_id` and `revision`
+  // are not read. A token from a listing of another directory is
+  // `InvalidArgument`.
+  string page_token = 7;
+  // `object_id` as a revision.
+  Revision revision = 8;
 }
 
 // One path under the tree.
 //
-// No mode and no size. A mode says little that `kind` does not, and a size
-// would cost a read of every blob to answer — this walks trees and nothing
-// else, so what it costs is proportional to directories rather than to files.
+// The size costs no blob read: the store already holds every object's
+// decoded size next to its kind, so what a listing costs is still
+// proportional to directories rather than to files.
 message TreeEntry {
   // Slash-separated, from the root of the tree, with no leading slash.
   //
@@ -68,21 +151,50 @@ message TreeEntry {
   // invalid sequences replaced, so a listing stays a listing rather than
   // failing over one file nobody can name.
   string path = 1;
-  // `OBJECT_KIND_BLOB` or `OBJECT_KIND_TREE`. Directories are listed as well
-  // as the files in them, so an empty one is still visible.
+  // `OBJECT_KIND_BLOB` or `OBJECT_KIND_TREE`, or `OBJECT_KIND_COMMIT` for a
+  // submodule when asked for. Directories are listed as well as the files in
+  // them, so an empty one is still visible.
   ObjectKind kind = 2;
   common.v1alpha1.ObjectId object_id = 3;
+  // What the file is, for a blob: a regular file, an executable, or a
+  // symbolic link, whose blob is its target. Unspecified for a directory or
+  // a submodule, which `kind` names. A mode git writes only in old trees,
+  // such as `100664`, reads as the file it checks out as.
+  FileMode file_mode = 4;
+  // A blob's decoded size in bytes, as `ObjectHeader.size` would report it.
+  // Zero for a directory or a submodule.
+  uint64 size = 5;
 }
 
-// Entries arrive in batches, breadth first: everything at one depth before
-// anything below it. Order within a depth is not promised.
+// What a file is, as a tree records it.
+enum FileMode {
+  FILE_MODE_UNSPECIFIED = 0;
+  // `100644`.
+  FILE_MODE_REGULAR = 1;
+  // `100755`.
+  FILE_MODE_EXECUTABLE = 2;
+  // `120000`: the blob, or `PutFile.content`, is the target. A `.gitmodules` cannot be one.
+  FILE_MODE_SYMLINK = 3;
+}
+
+// A page arrives in batches, in git's order (`git ls-tree -r -t`): the
+// entries of a directory in its tree's order, each directory followed at once
+// by what is under it.
 //
-// `truncated` is set when the walk stopped at the server's limit, and the
-// entries already sent are then a prefix of the answer rather than the whole
-// of it. A caller that must not draw a partial tree has to check it.
+// The last batch of a page that is not the last page carries
+// `next_page_token`. A caller that must not draw a partial tree has to check
+// it.
 message ListTreeResponse {
   repeated TreeEntry entries = 1;
+  // Set with `next_page_token`: what was sent is part of the listing.
   bool truncated = 2;
+  // Where a following call resumes, to be sent back as
+  // `ListTreeRequest.page_token`. Empty on the last page.
+  //
+  // Treat it as a token: what a page resumes from is this call's to decide.
+  string next_page_token = 3;
+  // On the first message of the first page, when the request set `revision`.
+  ResolvedRevision resolved = 4;
 }
 
 // The header always arrives first and carries no bytes of its own, so a
@@ -101,6 +213,8 @@ message ObjectHeader {
   // git's own notion of an object's size, not the compressed or deltified
   // size it happens to be stored at.
   uint64 size = 2;
+  // Set when the request set `revision`.
+  ResolvedRevision resolved = 3;
 }
 
 enum ObjectKind {
@@ -116,14 +230,28 @@ enum ObjectKind {
 message ListCommitsRequest {
   common.v1alpha1.RepoKey repo = 1;
   // Where the walk starts, and the newest commit it can report. A branch tip
-  // read from `ListRefs` needs no round trip to become one.
+  // read from `ListRefs` needs no round trip to become one. An annotated tag
+  // of a commit starts at that commit. Set this or `revision`, not both.
   common.v1alpha1.ObjectId commit_id = 2;
   // How many commits to walk at most. Clamped to a server limit, and a zero
   // asks for that limit.
   uint32 limit = 3;
   // Resume from a `ListCommitsResponse.next_page_token`. Empty starts at
-  // `commit_id`.
+  // `commit_id` or `revision`, which are not read when this is set.
   string page_token = 4;
+  // `commit_id` as a revision.
+  Revision revision = 5;
+  // Only the commits that changed what is at this path, spelled as
+  // `ListTreeRequest.path` is: `git log --first-parent -- <path>`, one path,
+  // no renames. A commit counts when the entry at the path differs from its
+  // first parent's, in id or in mode, and a root commit when the path is in
+  // it.
+  //
+  // One page walks a bounded run of history, so a page of a rarely changed
+  // path can come back short, or empty, with a `next_page_token` to go on
+  // from. Pass the same path with the token. The listing ends when
+  // `next_page_token` is empty, not when a page is.
+  string path = 6;
 }
 
 // One commit, as data rather than as bytes to parse.
@@ -166,16 +294,23 @@ message ListCommitsResponse {
   // Today it is the next commit's id. Treat it as a token rather than reading
   // one out of it: what a page resumes from is this call's to decide.
   string next_page_token = 2;
+  // On the first page, when the request set `revision`.
+  ResolvedRevision resolved = 3;
 }
 
 // ── merge bases ──────────────────────────────────────────────────────────
 
 message FindMergeBasesRequest {
   common.v1alpha1.RepoKey repo = 1;
-  // Both must be commits this repository stores. The pair is unordered: a
-  // merge base is symmetric.
+  // Both must be commits this repository stores, or annotated tags of them.
+  // The pair is unordered: a merge base is symmetric. Set each one or its
+  // revision, not both.
   common.v1alpha1.ObjectId commit_id_a = 2;
   common.v1alpha1.ObjectId commit_id_b = 3;
+  // `commit_id_a` and `commit_id_b` as revisions. A revision that names
+  // nothing is `NotFound`, unlike an unknown id.
+  Revision revision_a = 4;
+  Revision revision_b = 5;
 }
 
 message FindMergeBasesResponse {
@@ -191,14 +326,19 @@ message FindMergeBasesResponse {
   // large repository is every commit in it. A caller that reads this as an
   // answer draws a diff against the wrong commit; it means "unknown".
   bool exhausted = 2;
+
+  // Set for each side the request named by revision.
+  ResolvedRevision resolved_a = 3;
+  ResolvedRevision resolved_b = 4;
 }
 
 // ── commit diffs ─────────────────────────────────────────────────────────
 
 message DiffCommitRequest {
   common.v1alpha1.RepoKey repo = 1;
-  // The commit to diff. A tree is refused: what a commit changed is a
-  // question about its history, and a tree has none.
+  // The commit to diff, or an annotated tag of one. A tree is refused: what a
+  // commit changed is a question about its history, and a tree has none. Set
+  // this or `revision`, not both.
   common.v1alpha1.ObjectId commit_id = 2;
 
   // What to diff against. Unset is the commit's first parent, which is what
@@ -212,9 +352,37 @@ message DiffCommitRequest {
   // and holds no opinion about how they are related, as `IsAncestor` reports
   // ancestry without imposing it.
   common.v1alpha1.ObjectId base_commit_id = 3;
+
+  // `commit_id` and `base_commit_id` as revisions. At most one of
+  // `base_commit_id` and `base_revision` is set.
+  Revision revision = 4;
+  Revision base_revision = 5;
+
+  // Only the changes at these paths, and under them for a directory, as
+  // `git diff -- <path>...` selects them, each taken literally rather than as
+  // a pattern. Each is spelled as `ListTreeRequest.path` is, and need not
+  // exist on either side. Empty is every path.
+  //
+  // A commit that `ListCommits` lists for a path has changes here at that
+  // path. The diff reads no directory that holds no selected path, and
+  // `truncated` counts only selected changes.
+  repeated string paths = 6;
+
+  // Pair a deleted path and an added one as a rename, as `git diff -M` does.
+  // Unset reports a rename as a delete and an add. Renames pair only among
+  // the selected `paths`.
+  RenameDetection renames = 7;
 }
 
-// One path this commit changed, as the pair of blobs at it.
+// How alike a delete and an add must be to pair as a rename.
+message RenameDetection {
+  // As in `git diff -M<n>%`. Zero is git's default of 50, and 100 pairs only
+  // identical entries. Over 100 is `InvalidArgument`.
+  uint32 min_similarity_percent = 1;
+}
+
+// One path this commit changed, as the pair of entries at it: a blob, or a
+// submodule's commit.
 //
 // A caller that wants the text reads each id with `GetObject`, which is why
 // this carries none: a diff of a directory nobody opens should not cost the
@@ -227,10 +395,35 @@ message FileChange {
   // `old_object_id` is unset when the commit adds the path,
   // `new_object_id` when it deletes it. Never both.
   //
-  // A path that changed between a file and a directory reads as a delete and
-  // an add of the paths under it, because there is no pair of blobs to name.
+  // Both ids are equal when only the mode changed. A path that changed
+  // between a file or a submodule and a directory reads as a delete and an
+  // add of the paths under it, because there is no pair of entries to name.
   common.v1alpha1.ObjectId old_object_id = 2;
   common.v1alpha1.ObjectId new_object_id = 3;
+
+  // Each side's kind: `OBJECT_KIND_BLOB`, or `OBJECT_KIND_COMMIT` for a
+  // submodule, whose commit this repository does not store. Unspecified for
+  // the side that is absent.
+  ObjectKind old_kind = 4;
+  ObjectKind new_kind = 5;
+
+  // Each side's mode, as `TreeEntry.file_mode` reports it. Unspecified for a
+  // submodule and for the side that is absent.
+  FileMode old_mode = 6;
+  FileMode new_mode = 7;
+
+  // Each blob's decoded size, as `ObjectHeader.size` reports it, read from
+  // the index without reading the blob. Unset for a submodule and for the
+  // side that is absent.
+  optional uint64 old_size = 8;
+  optional uint64 new_size = 9;
+
+  // For a rename, the path of the old side; `path` is the new side's. Empty
+  // otherwise. A rename can change the mode too, so read both modes.
+  string old_path = 10;
+  // For a rename, how alike the two sides are, from 1 to 100, as git's `R087`
+  // reports it. Zero otherwise.
+  uint32 similarity_percent = 11;
 }
 
 // Changes arrive in batches, ordered by path across the whole answer.
@@ -244,10 +437,18 @@ message FileChange {
 // along, which is the history `ListCommits` walks. A commit with no parent
 // diffs against nothing, so every path in it is an add.
 //
-// No rename detection: git stores none, and a rename is a delete and an add
-// until somebody decides how alike is alike enough. `truncated` is set when
-// the diff stopped at the server's limit, as `ListTreeResponse.truncated` is.
+// A rename is a delete and an add unless `DiffCommitRequest.renames` asks to
+// pair them; then it is one change, at its new path. `truncated` is set when
+// the diff stopped at the server's limit, as `ListTreeResponse.truncated` is,
+// and counts a rename once.
 message DiffCommitResponse {
   repeated FileChange changes = 1;
   bool truncated = 2;
+  // On the first message, for each side the request named by revision.
+  ResolvedRevision resolved = 3;
+  ResolvedRevision base_resolved = 4;
+  // On the last message: a server limit stopped the comparison of contents.
+  // Identical entries are still paired, and similar ones may arrive as a
+  // delete and an add.
+  bool renames_incomplete = 5;
 }

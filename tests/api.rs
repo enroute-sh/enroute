@@ -9,8 +9,9 @@ mod common;
 
 use common::{Git, Server, api, commit, delete, expecting, put, put_as};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn server_side_commits_interoperate_with_git() {
+    let _clock = common::fast_forward(10);
     let server = Server::start_with(|c| {
         c.compute.merge_factor = 4;
         c.compute.flush_interval = std::time::Duration::from_millis(200);

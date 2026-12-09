@@ -25,8 +25,18 @@ service SyncService {
   // will not talk git.
   rpc PushToRemote(PushToRemoteRequest) returns (PushToRemoteResponse);
 
-  // Make the refs under some prefixes match a remote's, and report each ref
-  // that changed.
+  // What a remote holds: its refs, and where its `HEAD` points. Nothing is
+  // fetched, and no repository here is named.
+  //
+  // The first half of a fetch an application shapes itself: it reads the
+  // remote's refs here, decides which objects it wants and under which names,
+  // and passes those to `FetchFromRemote` as `refs`. Fails as
+  // `FetchFromRemote` does when the remote cannot be reached or will not talk
+  // git.
+  rpc ListRemoteRefs(ListRemoteRefsRequest) returns (ListRemoteRefsResponse);
+
+  // Make the refs under some prefixes match a remote's, or set named refs to
+  // objects fetched from it by id, and report each ref that changed.
   //
   // The objects come in with the checks a push runs, and every ref change
   // lands in one log entry. No hooks run, as for `RefService.UpdateRefs`:
@@ -41,7 +51,7 @@ service SyncService {
 message Remote {
   // The URL a git client would be given, e.g.
   // `https://github.com/acme/widgets.git`. Smart HTTP only, and `https` only
-  // unless the deployment allows otherwise.
+  // unless the deployment allows otherwise or `address_overrides` is set.
   string url = 1;
 
   // Credentials sent with every request, rather than after a challenge: a
@@ -55,6 +65,19 @@ message Remote {
     // Sent as `Authorization: Bearer`, for a host that reads one.
     string bearer_token = 3;
   }
+
+  // Overrides DNS resolution for `url`'s host: the addresses to connect to,
+  // as IP literals such as `203.0.113.7` or `2001:db8::7`. When set, Enroute
+  // does no DNS lookup and connects only to these, and does not check that
+  // the host resolves to them. TLS still verifies the certificate against
+  // `url`'s host. A `url` whose host is an IP literal must list that address
+  // here.
+  //
+  // `git.allow_private_remotes` does not apply to a call that sets this:
+  // `http` and addresses off the public internet, such as loopback, are
+  // allowed. The caller is then responsible for refusing an address it must
+  // not reach.
+  repeated string address_overrides = 4;
 }
 
 message BasicAuth {
@@ -124,6 +147,32 @@ message RefPushOutcome {
   }
 }
 
+message ListRemoteRefsRequest {
+  // The remote's credentials need only let it be read.
+  Remote remote = 1;
+  // Ref name prefixes, e.g. `refs/heads/`, as git's `ls-refs` takes them.
+  // Each starts with `refs/`, or the call is `InvalidArgument`. Empty lists
+  // every ref.
+  repeated string prefixes = 2;
+}
+
+message ListRemoteRefsResponse {
+  // In name order. `HEAD` is not one of them.
+  repeated RemoteRef refs = 1;
+  // The ref the remote's `HEAD` points at, e.g. `refs/heads/master`, whether
+  // or not it is under the prefixes. Empty when `HEAD` is detached, or the
+  // remote has none.
+  string head = 2;
+}
+
+message RemoteRef {
+  // Fully qualified, e.g. `refs/heads/main`.
+  string name = 1;
+  common.v1alpha1.ObjectId object_id = 2;
+  // For an annotated tag, what it tags, as `^{}` peels it. Unset otherwise.
+  common.v1alpha1.ObjectId peeled_object_id = 3;
+}
+
 message FetchFromRemoteRequest {
   common.v1alpha1.RepoKey repo = 1;
   // The remote's credentials need only let it be read.
@@ -134,7 +183,32 @@ message FetchFromRemoteRequest {
   // Refs outside them are not touched. Empty is refused rather than meaning
   // every ref: a remote's `refs/pull/` can hold more refs than a caller
   // wants.
+  //
+  // Set this or `refs`, not both.
   repeated string prefixes = 3;
+  // Refs here, each set to an object the remote is asked for by id, or
+  // deleted: what a caller chose after `ListRemoteRefs`, under names of its
+  // own. No two name the same ref.
+  repeated FetchRef refs = 4;
+}
+
+// One ref here, set to an object fetched from the remote by id.
+//
+// Checked as `RefService.UpdateRefs` checks a ref: no fetch moves a ref it
+// has not seen.
+message FetchRef {
+  // Fully qualified, e.g. `refs/imports/origin/main`, and named as a push
+  // names one.
+  string refname = 1;
+  // The object to set `refname` to, which the remote is asked for by id: a
+  // git server gives what its refs reach. Unset deletes `refname`, which
+  // needs `expected_object_id`.
+  common.v1alpha1.ObjectId object_id = 2;
+  // What `refname` holds here now. Unset means it does not exist: a create.
+  // A ref that holds anything else is `STATUS_REJECTED`, and the others still
+  // land. When it equals `object_id` there is nothing to do, and the ref is
+  // not in the outcomes.
+  common.v1alpha1.ObjectId expected_object_id = 3;
 }
 
 message FetchFromRemoteResponse {

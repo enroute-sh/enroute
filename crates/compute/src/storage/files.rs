@@ -382,20 +382,28 @@ impl crate::git::io::ReadAt for Scratch {
     }
 }
 
-/// Receive `body`, gunzipping it if `gzip`, in memory up to `mem_limit`
-/// bytes and spooled to a scratch file in `dir` beyond. Each chunk also
-/// goes to `tap` as it arrives, until its receiver is gone.
+/// How much of a body [`spool`] keeps: in memory up to `memory` bytes, and
+/// at all up to `max` (`None`: any size).
+pub(super) struct SpoolLimits {
+    pub(super) memory: usize,
+    pub(super) max: Option<u64>,
+}
+
+/// Receive `body`, gunzipping it if `gzip`, in memory and spooled to a
+/// scratch file in `dir` beyond, as `limits` says. Each chunk also goes to
+/// `tap` as it arrives, until its receiver is gone. `None` when the body is
+/// over `limits.max`.
 ///
-/// Gunzipped as it arrives, so `mem_limit` bounds what the body inflates to.
+/// Gunzipped as it arrives, so `limits` bounds what the body inflates to.
 pub(super) async fn spool<S, E>(
     pool: &Arc<BufferPool>,
     budget: &ScratchBudget,
     dir: &Path,
     body: S,
     gzip: bool,
-    mem_limit: usize,
+    limits: SpoolLimits,
     tap: tokio::sync::mpsc::Sender<Bytes>,
-) -> Result<Scratch>
+) -> Result<Option<Scratch>>
 where
     S: futures::Stream<Item = std::result::Result<Bytes, E>> + Unpin,
     E: Into<anyhow::Error>,
@@ -417,10 +425,14 @@ where
     let mut tap = Some(tap);
     let mut mem = Vec::new();
     let mut file: Option<AsyncFileWriter> = None;
+    let mut received = 0u64;
     while let Some(chunk) = body.try_next().await? {
+        received = received.saturating_add(u64::try_from(chunk.len())?);
+        let over = limits.max.is_some_and(|max| received > max);
         match &mut file {
+            _ if over => {}
             Some(f) => f.write(&chunk).await?,
-            None if mem.len() + chunk.len() > mem_limit => {
+            None if mem.len() + chunk.len() > limits.memory => {
                 let mut f = AsyncFileWriter::create(dir, budget).await?;
                 f.write(&mem).await?;
                 f.write(&chunk).await?;
@@ -429,16 +441,25 @@ where
             }
             None => mem.extend_from_slice(&chunk),
         }
+        // The tap still gets the chunk that crosses the limit, which can hold
+        // a push's commands.
         if let Some(t) = &tap
             && t.send(chunk).await.is_err()
         {
             tap = None;
         }
+        if over {
+            // The rest is read and dropped, so a git client still gets the
+            // report that says why.
+            drop((tap, file, mem));
+            while body.try_next().await?.is_some() {}
+            return Ok(None);
+        }
     }
-    Ok(match file {
+    Ok(Some(match file {
         None => Scratch::Mem(mem.into()),
         Some(f) => Scratch::File(Arc::new(ScratchFile::open(pool, f.finish().await?)?)),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -475,8 +496,13 @@ mod tests {
             let budget = ScratchBudget::generous();
             let (tap, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
             let tapped = tokio::spawn(drain(rx));
-            let spooled = spool(&pool, &budget, dir.path(), body, true, 1 << 20, tap)
+            let limits = SpoolLimits {
+                memory: 1 << 20,
+                max: None,
+            };
+            let spooled = spool(&pool, &budget, dir.path(), body, true, limits, tap)
                 .await
+                .unwrap()
                 .unwrap();
             assert!(tapped.await.unwrap() == data, "{size}");
             assert_eq!(matches!(spooled, Scratch::Mem(_)), in_memory, "{size}");
@@ -522,6 +548,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain thread holds the budget meanwhile"
+    )]
     fn a_full_budget_blocks_until_a_file_drops() {
         let (rt, dir) = (runtime(), tempfile::tempdir().unwrap());
         let _guard = rt.enter();
@@ -555,6 +585,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain thread holds the budget meanwhile"
+    )]
     fn a_blocking_pool_thread_waits_for_a_slot() {
         let (rt, dir) = (runtime(), tempfile::tempdir().unwrap());
         let budget = {

@@ -11,10 +11,12 @@ highlighted on both sides.
 | Page element | Call |
 | --- | --- |
 | History | `ListCommits`, paged by `nextPageToken` |
+| One file's history | `ListCommits` with `path` |
 | What one commit changed | `DiffCommit` with an unset base |
+| What one commit changed in one file | `DiffCommit` with `paths` |
 
-`DiffCommit` returns changed paths and the blob ID for each side. Fetch blobs
-by object ID so the page can cache repeated content.
+`DiffCommit` returns changed paths and, for each side, its ID, kind, mode, and
+size. Fetch blobs by object ID so the page can cache repeated content.
 
 ## Add the reads
 
@@ -91,6 +93,7 @@ A commit touching two hundred paths must not open two hundred requests:
 
 ```ts
 import { readBlob } from "@/lib/enroute";
+import { ObjectKind } from "@/lib/gen/enroute/api/v1alpha1/object";
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>) {
   const results: R[] = new Array(items.length);
@@ -107,8 +110,12 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return results;
 }
 
-async function sideOf(key: string, path: string, id?: { hex: string }) {
+async function sideOf(
+  key: string, path: string, id?: { hex: string }, kind?: ObjectKind,
+) {
   if (!id) return null;                        // added or deleted: null, not ""
+  // A submodule names a commit in another repository: nothing to read here.
+  if (kind !== ObjectKind.OBJECT_KIND_BLOB) return undefined;
   const blob = await readBlob(key, id.hex);
   if (blob.kind !== "text") return undefined;  // unshowable
   return { name: path, contents: blob.text, cacheKey: id.hex };
@@ -151,8 +158,8 @@ export default async function Page({
   const { changes, truncated } = await diffCommit(repo.id, hex);
 
   const files = await mapLimit(changes, 8, async (change) => {
-    const oldFile = await sideOf(repo.id, change.path, change.oldObjectId);
-    const newFile = await sideOf(repo.id, change.path, change.newObjectId);
+    const oldFile = await sideOf(repo.id, change.path, change.oldObjectId, change.oldKind);
+    const newFile = await sideOf(repo.id, change.path, change.newObjectId, change.newKind);
 
     if (oldFile === undefined || newFile === undefined) {
       return { path: change.path, unshowable: true as const };

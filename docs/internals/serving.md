@@ -139,5 +139,6 @@ credentials and the refs.
   already holds at the requested value is answered locally.
 - It dials only remotes that the deployment allows: `https`, public
   addresses, no redirects. `git.allow_private_remotes` lifts the first two
-  limits. The [reference](../reference/push-to-a-remote.md) lists the limits
+  limits, and so does a call that sets `address_overrides`, which is then
+  dialed in place of a DNS answer. The [reference](../reference/push-to-a-remote.md) lists the limits
   and the timeouts.

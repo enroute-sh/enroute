@@ -1,7 +1,7 @@
 //! A repository's replicated log, as one node hosts it: a
 //! [`shardlog::Node`] over the ledger's log store.
 //!
-//! The protocol is [`super::shardlog`]'s, and so is every decision in it:
+//! The protocol is [`enroute_shardlog`]'s, and so is every decision in it:
 //! the node takes appends, seals, installs and checks, and on the node the
 //! root appointed, sequences the log and runs read rounds. This module only
 //! gives it a store ([`LedgerStore`]) and carries its messages as frames;
@@ -13,14 +13,15 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use prost::Message as _;
 use raft_engine::LogBatch;
+use tokio::time::Instant;
 
+use enroute_shardlog::{self as shardlog, Cell, Pos, Response, Store, Term, Terms};
 use enroute_shared::state::RepoMeta;
 
 use crate::logdb::LogDb;
@@ -32,7 +33,6 @@ use crate::state::stored;
 use super::apply::{Progress, Proposal};
 use super::codec::{Cells, Proto};
 use super::engine::Reader;
-use super::shardlog::{self, Cell, Pos, Response, Store, Term, Terms};
 use super::transport::{Frame, frame as framed};
 
 /// The keys of a repository log's start and hard state in the log store.
@@ -272,6 +272,7 @@ impl LedgerStore {
             "its state is at {applied}, before the log's start ({})",
             start.index
         );
+        crate::logdb::drop_before_start(db, log, start.index, batch);
         let mut pos = Positions {
             start,
             terms: VecDeque::new(),
@@ -827,6 +828,35 @@ mod tests {
         store.write(6, cells(&[3]));
         write(&db, &mut store, installed.first());
         assert_eq!(terms(&db, 6), [3]);
+    }
+
+    #[test]
+    fn recovery_drops_cells_the_log_store_kept_before_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::logdb::open(&dir.path().join("log")).unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state"), 16 << 20).unwrap());
+        let mut store = LedgerStore::new(7, db.clone(), state.clone());
+        store.write(1, cells(&[1; 5]));
+        write(&db, &mut store, None);
+        // What raft-engine recovers once a purge loses the Compact of a
+        // log trimmed to 10: its start, and cells 1..=5 that it dropped.
+        let mut batch = LogBatch::default();
+        let start = Start { index: 10, term: 1 };
+        put_start(&mut batch, 7, &start, 0).unwrap();
+        db.write(&mut batch, true).unwrap();
+
+        let read = db.read(|db| read_log(db, 7)).unwrap();
+        let mut batch = LogBatch::default();
+        let (mut store, cells_after) =
+            LedgerStore::recover(7, (&db, &state), read, (10, 1), &mut batch)
+                .unwrap()
+                .unwrap();
+        assert!(cells_after.is_empty());
+        db.write(&mut batch, true).unwrap();
+        store.write(11, cells(&[2]));
+        write(&db, &mut store, None);
+        assert_eq!(db.first_index(7), Some(11));
+        assert_eq!(terms(&db, 11), [2]);
     }
 
     #[test]

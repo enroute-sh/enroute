@@ -93,17 +93,6 @@ message PutFile {
 
 message DeleteFile {}
 
-// What a file is, as a tree records it.
-enum FileMode {
-  FILE_MODE_UNSPECIFIED = 0;
-  // `100644`.
-  FILE_MODE_REGULAR = 1;
-  // `100755`.
-  FILE_MODE_EXECUTABLE = 2;
-  // `120000`: `content` is the target. A `.gitmodules` cannot be one.
-  FILE_MODE_SYMLINK = 3;
-}
-
 message CreateCommitResponse {
   // The new commit, where the branch now points. A following read, such as
   // `RefService.ListRefs`, sees it.

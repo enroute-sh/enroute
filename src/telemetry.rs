@@ -108,6 +108,10 @@ const DROPS_EVERY: Duration = Duration::from_secs(10);
 ///
 /// A dropped line leaves no trace on its own, so a gap in the console would
 /// otherwise read as a quiet stretch.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a thread of its own, outside the runtime"
+)]
 fn report_drops(dropped: ErrorCounter) -> Result<()> {
     thread::Builder::new()
         .name("console-drops".into())

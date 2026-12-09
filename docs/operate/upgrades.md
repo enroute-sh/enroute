@@ -198,6 +198,78 @@ not on the old one. To keep them, copy them back the same way, with
 
 ## Notes for specific releases
 
+### From 0.4.1 to 0.4.2
+
+- 0.4.2 reads the storage that 0.4.1 wrote. [Upgrade in place](#upgrade-in-place).
+- A `ledger` or `both` node exits with status 70 when its consensus engine
+  fails. Run each node under a supervisor that restarts it, such as systemd
+  with `Restart=on-failure` or Kubernetes. In 0.4.1 the node kept running,
+  failed every repository call with `consensus engine stopped`, and still
+  reported every ledger member alive.
+- When a `ledger` or `both` node starts, it drops log entries that its log
+  store kept from before a log's start. This works around
+  [tikv/raft-engine#418](https://github.com/tikv/raft-engine/issues/418),
+  which could make a node fail with `memtable <id> has a hole` after a
+  restart. The node logs
+  `dropping log entries the log store kept before the log's start` at the
+  `info` level when it drops entries.
+- `git.max_pack_size` is added. A push or a `FetchFromRemote` whose pack is
+  larger fails with the reason. It is unset by default, so packs of any size
+  are taken, as in 0.4.1.
+- The proto files add the calls and fields below. Generate your clients
+  again.
+- `ListTree` returns entries in the order `git ls-tree -r -t` prints them:
+  each directory followed at once by what is under it. In 0.4.1 it returned
+  them breadth first. A listing of more than 50,000 entries is now a prefix in
+  the new order, so it can leave out later directories at the top. Follow
+  `next_page_token`, or list one directory with `path` and `depth: 1`.
+- `ListTree` returns pages. When more entries follow, the last batch sets
+  `truncated` and `next_page_token`; send the token back as `page_token`.
+  `limit` sets the page size, up to 50,000 entries.
+- `TreeEntry` adds `file_mode` and `size`, and `ListTree` adds `path`,
+  `depth`, and `submodules`. A malformed `path`, such as `/src`, `src/`, or
+  `src//lib`, is `INVALID_ARGUMENT`. `FileMode` moves from `commit.proto` to
+  `object.proto` with the same name and package, so the wire is unchanged, but
+  generated code that imports it from the `commit.proto` file must import it
+  from the `object.proto` file.
+- `GetObject`, `ListTree`, `ListCommits`, `DiffCommit`, and `FindMergeBases`
+  take a revision, such as `main~1` or `v1.0:src`, beside each object id, and
+  echo what it resolved to. See
+  [Revisions](../reference/the-contract.md#revisions).
+- `ListTree`, `ListCommits`, `DiffCommit`, and `FindMergeBases` peel an
+  annotated tag to what it tags. In 0.4.1, `ListTree` refused a tag with
+  `INVALID_ARGUMENT`.
+- `ListCommits` adds `path`, which lists only the commits that changed it.
+- `DiffCommit` reports a change of mode alone and a change to a submodule,
+  which 0.4.1 left out, and `FileChange` adds each side's `kind`, `mode`, and
+  `size`. A submodule side has kind `OBJECT_KIND_COMMIT`, whose ID
+  `GetObject` cannot read, so check the kind before you read a side.
+- `DiffCommit` adds `paths`, which limits the diff to those paths and what is
+  under them. A 0.4.1 deployment ignores `paths` and returns every change.
+- `DiffCommit` adds `renames`, which pairs deletes and adds as `git diff -M`
+  does. `FileChange` adds `old_path` and `similarity_percent`, and the
+  response adds `renames_incomplete`. A 0.4.1 deployment ignores `renames` and
+  reports each rename as a delete and an add.
+- `ObjectService` adds `StatObjects`, which returns the kind and size of up
+  to 10,000 objects without reading them.
+- An object ID or page token of the repository's other format, such as 64
+  hex digits in a SHA-1 repository, is `INVALID_ARGUMENT` in every RPC. In
+  0.4.1 it named nothing: `GetObject`, `ListTree`, `ListCommits`, and
+  `DiffCommit` returned `NOT_FOUND`, `IsAncestor` returned `false`,
+  `FindMergeBases` found no base, `UpdateRefs` rejected the ref as a missing
+  object, and `CreateCommit` reported the branch as moved.
+- `SyncService` adds `ListRemoteRefs`, and `FetchFromRemote` adds `refs`, which
+  fetches objects by ID into refs you name. A 0.4.1 deployment ignores `refs`
+  and refuses the call, because it names no prefix.
+- `RepositoryService` adds `SetDefaultBranch`, which points `HEAD` at another
+  existing branch.
+- `Remote` adds `address_overrides`, which override DNS resolution for the
+  URL's host with addresses your application resolved and checked. A call
+  that sets it is not bound by `git.allow_private_remotes`, so it may dial
+  `http` and private addresses. See
+  [Override address resolution](../reference/push-to-a-remote.md#override-address-resolution).
+  A 0.4.1 deployment ignores the field and resolves the host itself.
+
 ### From 0.4.0 to 0.4.1
 
 - 0.4.1 reads the storage that 0.4.0 wrote. [Upgrade in place](#upgrade-in-place).

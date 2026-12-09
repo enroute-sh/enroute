@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property, UniformChooser};
 
-use enroute_ledger::consensus::shardlog::{
+use enroute_shardlog::{
     Cell, Cluster, Config, Effects, Limits, Msg, Node, Pos, Request, Response, Root, Store, Synced,
     Term, Terms, count, majority, rename_all,
 };
@@ -1664,6 +1664,7 @@ fn simulate() {
 #[test]
 #[ignore = "runs for up to SHARDLOG_SIM_SECS per planted bug"]
 #[expect(clippy::print_stderr, reason = "how fast each bug is found")]
+#[expect(clippy::disallowed_types, reason = "reports real time spent per bug")]
 fn simulate_finds_planted_bugs() {
     let secs = std::env::var("SHARDLOG_SIM_SECS").map_or(60, |s| s.parse().unwrap());
     let seed = walk_seed();

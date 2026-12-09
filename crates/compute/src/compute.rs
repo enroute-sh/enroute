@@ -71,6 +71,9 @@ pub struct ComputeConfig {
     /// does a delta that builds one. The check comes before the object is
     /// inflated, so a size that the pack only declares allocates nothing.
     pub max_object_bytes: u64,
+    /// A push or a fetch from a remote whose pack, inflated, is larger than
+    /// this fails. `None` takes a pack of any size.
+    pub max_pack_bytes: Option<u64>,
 }
 
 impl Default for ComputeConfig {
@@ -87,6 +90,7 @@ impl Default for ComputeConfig {
             create_on_push: true,
             default_object_format: ObjectFormat::Sha1,
             max_object_bytes: 100 << 20,
+            max_pack_bytes: None,
         }
     }
 }
@@ -152,7 +156,7 @@ pub struct Committed {
     /// The ledger's answer.
     pub outcome: Outcome,
     /// When the layer was published and the command proposed, for timing.
-    pub published: std::time::Instant,
+    pub published: tokio::time::Instant,
 }
 
 /// A compute node: it serves the repositories it follows, and runs their
@@ -435,7 +439,7 @@ impl Compute {
                 .add_layers
                 .push(IoClass::Commit.scope(publish).instrument(span).await?);
         }
-        let published = std::time::Instant::now();
+        let published = tokio::time::Instant::now();
         let propose = |commit: Commit| async move {
             let out = self
                 .propose(Command::commit(repo, commit).at(epoch))

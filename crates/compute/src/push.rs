@@ -2,14 +2,15 @@
 //! command, ask the hooks, commit what is left in one log entry, and report.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
+use tokio::time::Instant;
 
 use enroute_shared::state::{self, ATOMIC_FAILURE, Commit, REF_EXISTS, REF_STALE, RefUpdate};
 
 use crate::compute::Compute;
-use crate::git::io::{Incoming, ReadAt, Suffix};
+use crate::git::io::{Incoming, Owned, ReadAt, Suffix};
 use crate::git::oid::{ObjectFormat, Oid};
 use crate::git::refname::{self, BadTarget, Mode};
 use crate::hooks::{HookCommand, PreReceiveMode, PushContext, PushHooks, apply_judgements};
@@ -386,9 +387,25 @@ impl Compute {
                 (!inc.fill(1)?.is_empty()).then(|| pass1(&mut inc, req.format, &ws, max_object));
             Ok((req, scanned))
         });
-        let body = self.storage.spool(body, gzip, MEMORY_PUSH, tap).await?;
+        let max_pack = self.config.max_pack_bytes;
+        let body = self
+            .storage
+            .spool(body, gzip, MEMORY_PUSH, max_pack, tap)
+            .await?;
         tracing::debug!(target: "enroute::request_timing", spool_us = micros(t0.elapsed()), "spool timing");
         let (req, scanned) = scan.await??;
+        let Some(body) = body else {
+            // The scan saw a cut-off pack; the limit is why it failed.
+            let over = anyhow::anyhow!(
+                "pack is over the limit of {} bytes",
+                max_pack.unwrap_or_default()
+            );
+            let received = Received {
+                pack: Arc::new(Owned(Vec::new())),
+                scanned: Some(Err(over)),
+            };
+            return Ok((Some(received), req));
+        };
         let received = match scanned {
             Some(scanned) => Some(Received {
                 pack: Arc::new(Suffix::new(body, u64::try_from(req.pack_offset)?)?),

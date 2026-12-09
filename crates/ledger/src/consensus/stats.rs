@@ -1,7 +1,9 @@
 //! Statistics the loop and the apply thread log now and then
 //! (`enroute::ledger_timing`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 /// How often the statistics are logged.
 const EVERY: Duration = Duration::from_secs(5);

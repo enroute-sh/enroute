@@ -16,8 +16,9 @@ use std::time::Duration;
 use common::{Git, Server, clone_matches, cluster, local_store, push_commits, wait_until};
 use enroute::node::{Config, Role};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn compute_nodes_work_against_a_ledger_cluster() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let ledgers = cluster(root.path(), &store, 3, |_, c| {
@@ -89,8 +90,9 @@ async fn compute_nodes_work_against_a_ledger_cluster() {
 /// gRPC's 4 MiB default.
 ///
 /// A compute that followed again under load could not decode it before.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn computes_follow_repositories_with_large_states() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -200,8 +202,9 @@ async fn a_ledger_node_binds_only_its_internal_listener() {
 ///
 /// It does so even if it serves none of the repository's requests, and the
 /// next node takes over once it stops.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(start_paused = true)]
 async fn the_first_live_compute_in_order_maintains_a_repository() {
+    let _clock = common::fast_forward(10);
     let root = tempfile::tempdir().unwrap();
     let store = local_store(root.path());
     let ledgers = cluster(root.path(), &store, 1, |_, c| {

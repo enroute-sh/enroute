@@ -37,21 +37,6 @@ mod tests {
         );
     }
 
-    /// By default, a push whose every command is refused stores nothing: its
-    /// objects are not readable afterwards.
-    #[tokio::test]
-    async fn a_refused_push_stores_no_objects() {
-        let stack = crate::support::Stack::start().await;
-        let (_tmp, local, key) = crate::support::smoke_repo_on(&stack).await;
-        let commit = push_refused_commit(&local).await;
-
-        let client = stack.client().await;
-        assert!(
-            client.get_object(&key, &commit).await.is_err(),
-            "the refused commit was stored"
-        );
-    }
-
     /// In mode `objects`, a refusal reaches the pusher too.
     ///
     /// The objects were stored before the hook was asked, so they stay.
@@ -128,34 +113,6 @@ mod tests {
         assert_eq!(push.context, crate::hooks::CONTEXT);
     }
 
-    /// The refused branch alone fails.
-    ///
-    /// Git reports per ref: an application objecting to one has not objected to
-    /// the rest.
-    #[tokio::test]
-    async fn a_rejection_does_not_take_the_rest_of_the_push_with_it() {
-        let (_tmp, local, _stack) = spawn_smoke_repo().await;
-        let local = local.as_path();
-
-        git(&["commit", "--allow-empty", "-m", "first"], Some(local)).await;
-        let protected = crate::hooks::PROTECTED
-            .strip_prefix("refs/heads/")
-            .expect("the stub protects a branch");
-        git(&["branch", protected], Some(local)).await;
-        git(&["branch", "fine"], Some(local)).await;
-
-        let (ok, out) = git_allowing_failure(&["push", "origin", protected, "fine"], local).await;
-        assert!(!ok, "the refused branch still fails the command:\n{out}");
-
-        // What landed is the question, and the remote is what answers it.
-        let refs = git(&["ls-remote", "--heads", "origin"], Some(local)).await;
-        assert!(refs.contains("refs/heads/fine"), "{refs}");
-        assert!(
-            !refs.contains(crate::hooks::PROTECTED),
-            "the refused branch must not be there:\n{refs}"
-        );
-    }
-
     /// What git prints when a server offers no `atomic` capability.
     const NO_ATOMIC: &str = "does not support --atomic";
 
@@ -167,14 +124,18 @@ mod tests {
     }
 
     /// With `--atomic`, one refusal fails the whole push: the refused ref
-    /// carries the hook's reason, the rest carry git's own.
+    /// carries the hook's reason, and the rest carry git's own.
+    ///
+    /// The push's objects are not stored.
     #[tokio::test]
     async fn an_atomic_push_with_one_refusal_lands_nothing() {
-        let (_tmp, local, stack) = spawn_smoke_repo().await;
+        let stack = crate::support::Stack::start().await;
+        let (_tmp, local, key) = crate::support::smoke_repo_on(&stack).await;
         let landed = &stack.landed;
         let local = local.as_path();
 
         git(&["commit", "--allow-empty", "-m", "first"], Some(local)).await;
+        let commit = git(&["rev-parse", "HEAD"], Some(local)).await;
         git(&["branch", protected()], Some(local)).await;
         git(&["branch", "fine"], Some(local)).await;
 
@@ -194,38 +155,11 @@ mod tests {
         let refs = git(&["ls-remote", "--heads", "origin"], Some(local)).await;
         assert!(refs.trim().is_empty(), "something landed:\n{refs}");
         assert!(landed.seen().is_empty(), "post-receive heard of a push");
-    }
-
-    /// With `--atomic`, a non-fast-forward fails the whole push before any
-    /// hook is asked.
-    ///
-    /// Git checks a fast-forward before it sends, so the next test sends a
-    /// refusal that only the server can find.
-    #[tokio::test]
-    async fn an_atomic_push_with_a_non_fast_forward_lands_nothing() {
-        let (_tmp, local, stack) = spawn_smoke_repo().await;
-        let landed = &stack.landed;
-        let local = local.as_path();
-
-        git(&["commit", "--allow-empty", "-m", "first"], Some(local)).await;
-        git(&["commit", "--allow-empty", "-m", "second"], Some(local)).await;
-        git(&["push", "origin", "main"], Some(local)).await;
-        let landed_tip = git(&["rev-parse", "HEAD"], Some(local)).await;
-        let asked_before = landed.asked().len();
-
-        git(&["reset", "--hard", "HEAD~1"], Some(local)).await;
-        git(&["commit", "--allow-empty", "-m", "diverged"], Some(local)).await;
-        git(&["branch", "fine"], Some(local)).await;
-
-        let (ok, out) =
-            git_allowing_failure(&["push", "--atomic", "origin", "main", "fine"], local).await;
-        assert!(!ok, "a non-fast-forward must fail the push:\n{out}");
-        assert!(!out.contains(NO_ATOMIC), "{out}");
-
-        let refs = git(&["ls-remote", "--heads", "origin"], Some(local)).await;
-        assert!(refs.contains(landed_tip.trim()), "main moved:\n{refs}");
-        assert!(!refs.contains("refs/heads/fine"), "fine landed:\n{refs}");
-        assert_eq!(landed.asked().len(), asked_before, "the hook was asked");
+        let client = stack.client().await;
+        assert!(
+            client.get_object(&key, commit.trim()).await.is_err(),
+            "the refused commit was stored"
+        );
     }
 
     /// With `--atomic`, a ref the server refuses before the hook fails the

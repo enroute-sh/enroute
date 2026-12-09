@@ -1,0 +1,17 @@
+[package]
+name = "enroute-shardlog"
+description = "The shard log protocol: a replicated log whose sequencer a controller appoints, sans-IO and model-checked."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# Waived until this crate's code meets these `cargo xtask lint` rules.
+[package.metadata.xtask]
+lint-debt = ["comments"]
+
+[dev-dependencies]
+stateright.workspace = true

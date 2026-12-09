@@ -5,13 +5,14 @@ use tonic::{Code, Request, Response, Status};
 
 use enroute_api::api::v1alpha1::sync_service_server::SyncService;
 use enroute_api::api::v1alpha1::{
-    FetchFromRemoteRequest, FetchFromRemoteResponse, PushToRemoteRequest, PushToRemoteResponse,
-    RefFetchOutcome, RefPushOutcome, RefSpec as WireRefSpec, Remote as WireRemote,
+    FetchFromRemoteRequest, FetchFromRemoteResponse, ListRemoteRefsRequest, ListRemoteRefsResponse,
+    PushToRemoteRequest, PushToRemoteResponse, RefFetchOutcome, RefPushOutcome,
+    RefSpec as WireRefSpec, Remote as WireRemote, RemoteRef as WireRemoteRef,
     ref_fetch_outcome::Status as WireFetchStatus, ref_push_outcome::Status as WirePushStatus,
     remote::Credentials,
 };
 
-use crate::contract::wire::wire_oid_or_unset;
+use crate::contract::wire::{optional_oid, wire_oid, wire_oid_or_unset};
 use crate::protocol::receive_pack::PushCommand;
 use crate::push::Refusal;
 use crate::remote::{self, Error};
@@ -38,6 +39,36 @@ impl SyncService for Api {
         }))
     }
 
+    #[tracing::instrument(name = "enroute::grpc::list_remote_refs", skip(self, request))]
+    async fn list_remote_refs(
+        &self,
+        request: Request<ListRemoteRefsRequest>,
+    ) -> Result<Response<ListRemoteRefsResponse>, Status> {
+        let request = request.into_inner();
+        let remote = parse_remote(
+            request
+                .remote
+                .ok_or_else(|| Status::invalid_argument("no remote given"))?,
+        )?;
+        let listing = self
+            .remotes
+            .list_refs(&remote, &request.prefixes)
+            .await
+            .map_err(|error| sync_failed(&error))?;
+        Ok(Response::new(ListRemoteRefsResponse {
+            refs: listing
+                .refs
+                .into_iter()
+                .map(|r| WireRemoteRef {
+                    name: r.name,
+                    object_id: Some(wire_oid(r.oid)),
+                    peeled_object_id: r.peeled.map(wire_oid),
+                })
+                .collect(),
+            head: listing.head.unwrap_or_default(),
+        }))
+    }
+
     #[tracing::instrument(name = "enroute::grpc::fetch_from_remote", skip(self, request))]
     async fn fetch_from_remote(
         &self,
@@ -45,13 +76,37 @@ impl SyncService for Api {
     ) -> Result<Response<FetchFromRemoteResponse>, Status> {
         let request = request.into_inner();
         let (key, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let format = snap.format();
+        // One or the other: an empty `refs` keeps 0.4's meaning, so a
+        // request with no prefixes is refused as it was.
+        let wanted = match (request.prefixes.is_empty(), request.refs.is_empty()) {
+            (false, false) => {
+                return Err(Status::invalid_argument(
+                    "a fetch names both ref prefixes and refs",
+                ));
+            }
+            (_, true) => remote::Wanted::Prefixes(request.prefixes),
+            (true, false) => remote::Wanted::Refs(
+                request
+                    .refs
+                    .into_iter()
+                    .map(|r| {
+                        Ok(remote::FetchRef {
+                            refname: r.refname,
+                            object: optional_oid(r.object_id.as_ref(), format)?,
+                            expected: optional_oid(r.expected_object_id.as_ref(), format)?,
+                        })
+                    })
+                    .collect::<Result<_, Status>>()?,
+            ),
+        };
         let fetch = remote::FetchRequest {
             remote: parse_remote(
                 request
                     .remote
                     .ok_or_else(|| Status::invalid_argument("no remote given"))?,
-            ),
-            prefixes: request.prefixes,
+            )?,
+            wanted,
         };
         let remote::Fetched {
             changes,
@@ -100,15 +155,25 @@ fn parse_push(request: PushToRemoteRequest) -> Result<remote::PushRequest, Statu
         .ok_or_else(|| Status::invalid_argument("no remote given"))?;
 
     Ok(remote::PushRequest {
-        remote: parse_remote(remote),
+        remote: parse_remote(remote)?,
         refs: request.refs.into_iter().map(parse_refspec).collect(),
         atomic: request.atomic,
     })
 }
 
-fn parse_remote(remote: WireRemote) -> remote::Remote {
-    remote::Remote {
+fn parse_remote(remote: WireRemote) -> Result<remote::Remote, Status> {
+    let address_overrides = remote
+        .address_overrides
+        .iter()
+        .map(|address| {
+            address.parse().map_err(|error| {
+                Status::invalid_argument(format!("{address:?} is not an IP address: {error}"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(remote::Remote {
         url: remote.url,
+        address_overrides,
         credentials: remote.credentials.map(|credentials| match credentials {
             Credentials::Basic(basic) => remote::Credentials::Basic {
                 username: basic.username,
@@ -116,7 +181,7 @@ fn parse_remote(remote: WireRemote) -> remote::Remote {
             },
             Credentials::BearerToken(token) => remote::Credentials::Bearer(token),
         }),
-    }
+    })
 }
 
 fn parse_refspec(spec: WireRefSpec) -> remote::RefSpec {

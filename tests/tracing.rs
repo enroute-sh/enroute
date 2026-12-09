@@ -44,8 +44,9 @@ fn parent<'a>(spans: &'a [SpanData], child: &SpanData) -> &'a SpanData {
         .unwrap_or_else(|| panic!("the parent of {} is not among the spans", child.name))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_push_is_one_trace_across_compute_and_ledger() {
+    let _clock = common::fast_forward(10);
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
